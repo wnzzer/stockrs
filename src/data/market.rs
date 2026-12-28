@@ -110,7 +110,7 @@ fn infer_market(code: &str) -> Option<Market> {
     match code.as_bytes()[0] {
         b'6' | b'9' | b'5' => Some(Market::SH),
         b'1' if code.starts_with("11") => Some(Market::SH),
-        b'0' | b'1' | b'2' | b'3' => Some(Market::SZ),
+        b'0'..=b'3' => Some(Market::SZ),
         _ => None,
     }
 }

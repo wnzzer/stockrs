@@ -227,7 +227,8 @@ fn mode_pnl(mode: CostMode, cost: f64, value: f64, realized: f64) -> (f64, Optio
         CostMode::Diluted => cost - realized,
     };
     let pnl = value - base;
-    (pnl, (base > 0.0).then(|| pnl / base))
+    let pct = if base > 0.0 { Some(pnl / base) } else { None };
+    (pnl, pct)
 }
 
 async fn dashboard(store: &Store, cost_mode: CostMode) -> Result<()> {
