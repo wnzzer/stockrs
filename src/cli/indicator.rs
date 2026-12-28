@@ -1,19 +1,24 @@
 use anyhow::{anyhow, Result};
 
-use crate::data::{resolve_input, source, Store};
+use crate::data::{benchmark, resolve_input, source, Store};
 use crate::indicator;
 
 pub async fn run(code: String, period: usize) -> Result<()> {
     let (code, market) = resolve_input(&code).ok_or_else(|| anyhow!("无法识别的代码 {}", code))?;
     let store = Store::open_default()?;
-    let mut klines = store.get_klines(&code, crate::data::Period::Day, None, None)?;
+    let is_index = benchmark::is_index(&code, market);
+    let mut klines = if is_index {
+        Vec::new() // 基准缓存可能只覆盖某次回测的区间，不能用作“最新”指标
+    } else {
+        store.get_klines(&code, crate::data::Period::Day, None, None)?
+    };
     if klines.is_empty() {
         // 指数从不 data add(且与同码股票在 klines 表按 code 冲突),普通股也可能未跟踪:
         // 直连行情源在线取数,仅用于本次计算,不落库(避免与同码标的互相覆盖)。
-        let (_, ks, _) = source::fetch_klines(&code, market, crate::data::Period::Day, "0", "0")
+        let batch = source::fetch_klines(&code, market, crate::data::Period::Day, "0", "0")
             .await
             .map_err(|e| anyhow!("{} 无本地数据,在线获取也失败:{}", code, e))?;
-        klines = ks;
+        klines = batch.bars;
     }
     if klines.is_empty() {
         return Err(anyhow!("{} 无数据", code));
@@ -28,7 +33,12 @@ pub async fn run(code: String, period: usize) -> Result<()> {
     let ma = |p: usize| fmt(indicator::sma(&close, p)[last]);
     let ema = |p: usize| fmt(indicator::ema(&close, p)[last]);
 
-    println!("{} 最新技术指标（{}）", code, latest.date);
+    println!(
+        "{} 最新技术指标（{}，{}）",
+        code,
+        latest.date,
+        market.currency()
+    );
     println!("收盘价：{:.2}", latest.close);
     println!();
     println!("MA{:<3} : {}", period, ma(period));
@@ -70,13 +80,18 @@ pub async fn run(code: String, period: usize) -> Result<()> {
     );
 
     // 基本面(最新一条,若已 data add/update 拉过)
-    if let Some(f) = store.get_fundamentals(&code, None, None)?.last() {
+    let fundamental = if is_index {
+        None
+    } else {
+        store.latest_fundamental(&code)?
+    };
+    if let Some(f) = fundamental {
         let fv = |v: Option<f64>| match v {
             Some(x) => format!("{:.2}", x),
             None => "--".to_string(),
         };
         let mv = match f.total_mv {
-            Some(v) => format!("{:.1}亿", v / 1e8),
+            Some(v) => format!("{:.1}亿 {}", v / 1e8, market.currency()),
             None => "--".to_string(),
         };
         println!();

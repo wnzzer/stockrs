@@ -14,12 +14,22 @@ fn parse_period(s: &str) -> Result<crate::data::Period, String> {
         .ok_or_else(|| format!("未知周期 {}（可用 d/1m/5m/15m/30m/60m）", s))
 }
 
+/// 跟踪、持仓和回测共用同一规范代码。行情与指标另可用指数别名。
+fn stock_input(input: &str) -> anyhow::Result<(String, crate::data::Market)> {
+    crate::data::normalize_code(input).ok_or_else(|| {
+        anyhow::anyhow!(
+            "无法识别的股票代码 {}（如 600519、hk00700、AAPL、BRK.B）",
+            input
+        )
+    })
+}
+
 #[derive(Parser)]
 #[command(
     name = "stockrs",
     version,
-    about = "轻量 A 股量化 CLI 工具",
-    after_help = "上手:\n  stockrs data add 600519          下载日K(港股用 hk00700)\n  stockrs strategy new my.rhai     新建策略模板(含完整 ctx API 注释)\n  stockrs backtest my.rhai --stock 600519\n\n各子命令用 `stockrs <命令> --help` 看细节。完整文档见 README:\nhttps://github.com/wnzzer/stockrs"
+    about = "轻量 A 股、港股、美股量化 CLI 工具",
+    after_help = "上手示例\n  stockrs quote 600519 hk00700 AAPL BRK.B\n  stockrs data add 600519 hk00700 AAPL\n  stockrs strategy new my.rhai\n  stockrs backtest my.rhai --stock AAPL --benchmark sp500\n\n用 stockrs <命令> --help 查看参数。文档见 https://github.com/wnzzer/stockrs"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -28,16 +38,16 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// 数据管理（跟踪列表与日K维护）
+    /// 数据管理（跟踪列表、日线与分钟线）
     #[command(subcommand)]
     Data(data::DataCmd),
 
-    /// 实时行情查询
+    /// 查询行情（美股为常规时段，可能延迟）
     #[command(
-        after_help = "PE/PB 依次取自 东财实时 → 腾讯实时(A股/港股) → 本地基本面;\n带 * 者来自本地基本面(截至最近收盘),实时源未提供。\n\n默认按 东财 → 腾讯 → 雪球 → 新浪 故障切换;--source 可强制单一源\n(不切换,失败直接报错),取值 eastmoney/tencent/xueqiu/sina。\n注意雪球 quotec 不返回名称与 PE/PB。"
+        after_help = "可混查多个市场，例如 stockrs quote 600519 700 AAPL BRK-B SPY hsi sp500。\n美股支持 AAPL、AAPL.US、US:AAPL。与指数别名重名时用 US:SH 等显式写法。\n沪深优先东财，港美股优先腾讯。--source 强制单一行情源。\n带 * 的 PE/PB 来自本地日频估值，行情可能延迟。"
     )]
     Quote {
-        /// 一个或多个代码（指数用 sh000001/上证指数/hs300）
+        /// 股票、ETF 或指数（例如 600519、hk00700、AAPL、hs300、hsi、sp500）
         codes: Vec<String>,
         /// 强制指定行情源（eastmoney/tencent/xueqiu/sina），缺省为故障切换
         #[arg(long)]
@@ -46,7 +56,7 @@ pub enum Commands {
 
     /// 技术指标展示
     Indicator {
-        /// 股票/基金/指数代码（港股 hk00700；指数 sh000001 或 上证指数）
+        /// 股票、ETF 或指数（例如 hk00700、AAPL、sh000001、sp500）
         code: String,
         /// 指标周期（默认 20）
         #[arg(long, default_value_t = 20)]
@@ -55,7 +65,7 @@ pub enum Commands {
 
     /// 回测策略脚本（单标的 / 多股票组合 / 参数扫描）
     #[command(
-        after_help = "示例:\n  单标的    stockrs backtest strategies/sma_cross.rhai --stock 600519 --start 2023-01-01\n  港股      stockrs backtest strategies/sma_cross.rhai --stock hk00700\n  组合      stockrs backtest strategies/momentum_rotation.rhai --universe\n  基准对比  stockrs backtest strategies/sma_cross.rhai --stock 600519 --benchmark hs300\n  参数扫描  stockrs backtest strategies/sma_cross_param.rhai --stock 600519 --param fast=5,10 --optimize sharpe\n\n新建策略: stockrs strategy new my.rhai   (生成带完整 ctx API 注释的模板)"
+        after_help = "示例\n  单标的    stockrs backtest strategies/sma_cross.rhai --stock 600519 --start 2023-01-01\n  港股      stockrs backtest strategies/sma_cross.rhai --stock hk00700 --benchmark hsi\n  美股      stockrs backtest strategies/sma_cross.rhai --stock AAPL --benchmark sp500\n  组合      stockrs backtest strategies/momentum_rotation.rhai --universe --currency USD\n  基准对比  stockrs backtest strategies/sma_cross.rhai --stock 600519 --benchmark hs300\n  参数扫描  stockrs backtest strategies/sma_cross_param.rhai --stock 600519 --param fast=5,10 --optimize sharpe\n\n用 stockrs strategy new my.rhai 生成策略模板。"
     )]
     Backtest {
         /// Rhai 策略脚本路径
@@ -64,18 +74,21 @@ pub enum Commands {
         #[arg(long)]
         stock: Option<String>,
         /// 组合回测股票列表（逗号分隔或多次指定），与 --stock 互斥
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', conflicts_with = "universe")]
         stocks: Vec<String>,
         /// 组合回测使用全部已跟踪股票
         #[arg(long)]
         universe: bool,
+        /// 仅使用指定币种的跟踪股票（CNY/HKD/USD）
+        #[arg(long, requires = "universe")]
+        currency: Option<crate::data::Currency>,
         #[arg(long)]
         start: Option<String>,
         #[arg(long)]
         end: Option<String>,
         #[arg(long, default_value_t = 100_000.0)]
         capital: f64,
-        /// 基准指数：hs300/zz500/sh/sz/cyb 等别名或指数代码
+        /// 基准指数（hs300、zz500、hsi、sp500、nasdaq、ndx、dji 等）
         #[arg(long)]
         benchmark: Option<String>,
         /// 参数扫描：key=v1,v2,...（可重复指定多个参数做网格）
@@ -116,6 +129,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             stock,
             stocks,
             universe,
+            currency,
             start,
             end,
             capital,
@@ -125,8 +139,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             period,
         } => {
             backtest::run(
-                script, stock, stocks, universe, start, end, capital, benchmark, param, optimize,
-                period,
+                script, stock, stocks, universe, currency, start, end, capital, benchmark, param,
+                optimize, period,
             )
             .await
         }

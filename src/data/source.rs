@@ -1,11 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 
-use super::models::{KLine, Market, Period, Quote};
-use super::{eastmoney::Eastmoney, sina::Sina, tencent::Tencent, xueqiu::Xueqiu};
+use super::{eastmoney::Eastmoney, sina::Sina, tencent::Tencent, xueqiu::Xueqiu, yahoo::Yahoo};
+use super::{KLine, Market, Period, Quote};
 
 /// 带超时的共享 HTTP 客户端。超时是故障切换能生效的前提：
 /// 某个源卡住时必须尽快失败，才能切到下一个源。
@@ -49,60 +50,77 @@ pub trait KlineSource: Send + Sync {
     ) -> Result<(String, Vec<KLine>)>;
 }
 
-/// 故障切换顺序：东财（字段最全）→ 腾讯（前复权+区间）→ 雪球 → 新浪。
-///
-/// 雪球排在腾讯**之后**：它的 quotec 不返回股票名称与 PE/PB，排到腾讯前面会在
-/// 东财失效时白丢这两样（腾讯 A股/港股都给）。放在新浪之前即可拿到"比新浪稳"
-/// 的冗余收益，又不牺牲字段完整度。
-fn quote_sources() -> Vec<Box<dyn QuoteSource>> {
-    vec![
-        Box::new(Eastmoney),
-        Box::new(Tencent),
-        Box::new(Xueqiu),
-        Box::new(Sina),
-    ]
-}
+/// 分市场选择首选源。沪深在东财缺失的代码会和港美股一起交给腾讯批量补齐。
+type QuoteStage = (&'static dyn QuoteSource, fn(Market) -> bool);
+const QUOTE_STAGES: &[QuoteStage] = &[
+    (&Eastmoney, |m| matches!(m, Market::SH | Market::SZ)),
+    (&Tencent, |_| true),
+    (&Eastmoney, |m| matches!(m, Market::HK | Market::US)),
+    (&Xueqiu, |_| true),
+    (&Sina, |_| true),
+];
 
-fn kline_sources() -> Vec<Box<dyn KlineSource>> {
-    vec![
-        Box::new(Eastmoney),
-        Box::new(Tencent),
-        Box::new(Xueqiu),
-        Box::new(Sina),
-    ]
+/// 明确区分行情和历史数据能力。新浪 CN_MarketData 不接受港美股，
+/// 雪球 K 线的时间转换仅适用于 UTC+8 市场。
+fn kline_sources(market: Market, period: Period) -> &'static [&'static dyn KlineSource] {
+    match (market, period.is_intraday()) {
+        (Market::US, true) => &[&Yahoo],
+        (Market::US, false) => &[&Yahoo, &Tencent],
+        (Market::HK, true) => &[&Eastmoney, &Xueqiu, &Yahoo],
+        (Market::HK, false) => &[&Eastmoney, &Tencent, &Xueqiu, &Yahoo],
+        (Market::SH | Market::SZ, true) => &[&Eastmoney, &Xueqiu, &Sina],
+        (Market::SH | Market::SZ, false) => &[&Eastmoney, &Tencent, &Xueqiu, &Sina],
+    }
 }
 
 /// 可用行情源名字（`quote --source` 的取值，也用于报错提示）。
 pub const QUOTE_SOURCE_NAMES: &[&str] = &["eastmoney", "tencent", "xueqiu", "sina"];
 
 /// 按名字取单个行情源，供 `--source` 强制指定（不做故障切换）。
-fn quote_source_by_name(name: &str) -> Option<Box<dyn QuoteSource>> {
+fn quote_source_by_name(name: &str) -> Option<&'static dyn QuoteSource> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "eastmoney" | "em" | "dongcai" => Some(Box::new(Eastmoney)),
-        "tencent" | "qq" => Some(Box::new(Tencent)),
-        "xueqiu" | "xq" => Some(Box::new(Xueqiu)),
-        "sina" | "sn" => Some(Box::new(Sina)),
+        "eastmoney" | "em" | "dongcai" => Some(&Eastmoney),
+        "tencent" | "qq" => Some(&Tencent),
+        "xueqiu" | "xq" => Some(&Xueqiu),
+        "sina" | "sn" => Some(&Sina),
         _ => None,
     }
 }
 
-/// 依次尝试各日K源，返回首个成功结果及其来源名。
+/// 一次下载的行情与来源必须一起传递，增量更新依赖来源判断复权口径。
+pub struct KlineBatch {
+    pub name: String,
+    pub bars: Vec<KLine>,
+    pub source: &'static str,
+}
+
+/// 依次尝试市场和周期可用的 K 线源，返回首个成功结果。
 pub async fn fetch_klines(
     code: &str,
     market: Market,
     period: Period,
     beg: &str,
     end: &str,
-) -> Result<(String, Vec<KLine>, &'static str)> {
+) -> Result<KlineBatch> {
     let mut errs = Vec::new();
-    for src in kline_sources() {
+    for src in kline_sources(market, period) {
         match src.klines(code, market, period, beg, end).await {
-            Ok((name, ks)) if !ks.is_empty() => return Ok((name, ks, src.name())),
+            Ok((name, bars)) if !bars.is_empty() => {
+                return Ok(KlineBatch {
+                    name,
+                    bars,
+                    source: src.name(),
+                })
+            }
             Ok(_) => errs.push(format!("  [{}] 返回空数据", src.name())),
             Err(e) => errs.push(format!("  [{}] {}", src.name(), e)),
         }
     }
-    Err(anyhow!("所有日K源均失败：\n{}", errs.join("\n")))
+    Err(anyhow!(
+        "{code} 所有{}数据源均失败：\n{}",
+        period.label(),
+        errs.join("\n")
+    ))
 }
 
 /// 批量行情，带故障切换：优先用批量接口一次拿多只；某源缺失的代码
@@ -110,7 +128,7 @@ pub async fn fetch_klines(
 pub async fn fetch_quotes(
     reqs: &[(String, Market)],
 ) -> Result<(Vec<(Quote, &'static str)>, Vec<String>)> {
-    fetch_quotes_with(quote_sources(), reqs).await
+    fetch_quotes_with(QUOTE_STAGES, reqs).await
 }
 
 /// 只用指定的一个源取批量行情（`quote --source`）：不做故障切换，
@@ -126,43 +144,53 @@ pub async fn fetch_quotes_from(
             QUOTE_SOURCE_NAMES.join(" / ")
         )
     })?;
-    fetch_quotes_with(vec![src], reqs).await
+    fetch_quotes_with(&[(src, |_| true)], reqs).await
 }
 
 async fn fetch_quotes_with(
-    sources: Vec<Box<dyn QuoteSource>>,
+    stages: &[QuoteStage],
     reqs: &[(String, Market)],
 ) -> Result<(Vec<(Quote, &'static str)>, Vec<String>)> {
-    let mut found: std::collections::HashMap<String, (Quote, &'static str)> =
-        std::collections::HashMap::new();
-    let mut remaining: Vec<(String, Market)> = reqs.to_vec();
+    // 000001 在沪深各有一个标的。只按 code 去重会把银行和上证指数合并。
+    let mut found = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut remaining: Vec<_> = reqs.iter().filter(|r| seen.insert(*r)).cloned().collect();
     let mut errs = Vec::new();
 
-    for src in sources {
+    for &(src, eligible) in stages {
         if remaining.is_empty() {
             break;
         }
-        match src.quotes(&remaining).await {
+        let batch: Vec<_> = remaining
+            .iter()
+            .filter(|(_, m)| eligible(*m))
+            .cloned()
+            .collect();
+        if batch.is_empty() {
+            continue;
+        }
+        match src.quotes(&batch).await {
             Ok(quotes) => {
+                let requested: HashSet<_> = batch.iter().collect();
                 for q in quotes {
-                    found.entry(q.code.clone()).or_insert((q, src.name()));
+                    let key = (q.code.clone(), q.market);
+                    if q.price.is_finite() && q.price > 0.0 && requested.contains(&key) {
+                        found.entry(key).or_insert((q, src.name()));
+                    }
                 }
-                remaining.retain(|(c, _)| !found.contains_key(c));
+                remaining.retain(|key| !found.contains_key(key));
             }
             Err(e) => errs.push(format!("  [{}] {}", src.name(), e)),
         }
     }
-
-    // 一条都没拿到且各源都报了错:把原因抛出去,否则调用方只会看到
-    // "所有数据源均无数据",真正的原因(限流/需要 token/网络)全被咽掉。
-    if found.is_empty() && !errs.is_empty() {
+    if found.is_empty() && !reqs.is_empty() {
+        if errs.is_empty() {
+            return Err(anyhow!("未查到行情，请检查代码及所选数据源"));
+        }
         return Err(anyhow!("所有行情源均失败：\n{}", errs.join("\n")));
     }
 
-    let ordered = reqs
-        .iter()
-        .filter_map(|(c, _)| found.remove(c))
-        .collect::<Vec<_>>();
+    let ordered = reqs.iter().filter_map(|key| found.remove(key)).collect();
     let failed = remaining.into_iter().map(|(c, _)| c).collect();
     Ok((ordered, failed))
 }
@@ -274,5 +302,116 @@ mod batch_tests {
             .unwrap();
         assert_eq!(q.len(), 2);
         assert!(q.iter().all(|x| x.price > 0.0 && x.high >= x.low));
+    }
+}
+
+#[cfg(test)]
+mod market_tests {
+    use super::*;
+
+    #[test]
+    fn kline_chain_skips_incompatible_sources() {
+        let names = |m, p| {
+            kline_sources(m, p)
+                .iter()
+                .map(|s| s.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(Market::US, Period::Day), ["yahoo", "tencent"]);
+        assert_eq!(names(Market::US, Period::Min1), ["yahoo"]);
+        assert_eq!(
+            names(Market::SH, Period::Day),
+            ["eastmoney", "tencent", "xueqiu", "sina"]
+        );
+        assert!(!names(Market::HK, Period::Min5).contains(&"sina"));
+    }
+
+    struct TestFeed(&'static str, f64);
+    #[async_trait]
+    impl QuoteSource for TestFeed {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        async fn quote(&self, code: &str, market: Market) -> Result<Quote> {
+            Ok(Quote {
+                as_of: None,
+                code: code.to_string(),
+                market,
+                name: String::new(),
+                price: self.1,
+                prev_close: 1.0,
+                open: 1.0,
+                high: 1.0,
+                low: 1.0,
+                volume: 0.0,
+                amount: 0.0,
+                turnover: None,
+                pe: None,
+                pb: None,
+                change: 0.0,
+                change_pct: 0.0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_preserves_order_and_market_and_retries_zero_prices() {
+        let stages: &[QuoteStage] = &[
+            (&TestFeed("invalid", 0.0), |_| true),
+            (&TestFeed("shanghai", 2.0), |m| m == Market::SH),
+            (&TestFeed("other", 3.0), |m| m != Market::HK),
+        ];
+        let (got, missing) = fetch_quotes_with(
+            stages,
+            &[
+                ("AAPL".into(), Market::US),
+                ("000001".into(), Market::SZ),
+                ("000001".into(), Market::SH),
+                ("00700".into(), Market::HK),
+                ("AAPL".into(), Market::US),
+                ("00700".into(), Market::HK),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing, ["00700"]);
+        assert_eq!(
+            got.iter().map(|(q, s)| (q.market, *s)).collect::<Vec<_>>(),
+            [
+                (Market::US, "other"),
+                (Market::SZ, "other"),
+                (Market::SH, "shanghai")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn us_tencent_live() {
+        let (qs, missing) = fetch_quotes_from(
+            "tencent",
+            &[
+                ("AAPL".into(), Market::US),
+                ("BRK.B".into(), Market::US),
+                ("SPY".into(), Market::US),
+                ("00700".into(), Market::HK),
+                ("600519".into(), Market::SH),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(qs.len(), 5);
+        assert!(qs
+            .iter()
+            .all(|(q, _)| q.price > 0.0 && q.prev_close > 0.0 && q.high >= q.low));
+        let (_, bars) = Tencent
+            .klines("BRK.B", Market::US, Period::Day, "20240102", "20240105")
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 4);
+        assert_eq!(bars[0].code, "BRK.B");
+        assert_eq!(bars[0].date, "2024-01-02");
     }
 }

@@ -1,14 +1,14 @@
 [package]
 name = "stockrs"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
-description = "轻量 A 股量化 CLI 工具"
+description = "轻量 A 股、港股、美股量化 CLI 工具"
 license = "MIT"
 
 [dependencies]
 # 关掉 clap 的 color/suggestions（省 anstream/anstyle/strsim）
 clap = { version = "4.5", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 # rustls-tls-webpki-roots 走 ring + 内置根证书，避开庞大的 aws-lc-sys(C 库)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }

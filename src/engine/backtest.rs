@@ -2,7 +2,6 @@ use anyhow::Result;
 
 use super::context::{Ctx, Inner, Order, TradeRec};
 use super::metrics::{self, Metrics};
-use super::rules::floor_to_lot;
 
 pub struct BacktestResult {
     pub metrics: Metrics,
@@ -16,7 +15,7 @@ where
 {
     let n = ctx.0.lock().unwrap().klines.len();
     let initial = ctx.0.lock().unwrap().cash;
-    let bars_per_year = ctx.0.lock().unwrap().period.bars_per_year();
+    let bars_per_year = ctx.0.lock().unwrap().bars_per_year;
 
     for i in 0..n {
         {
@@ -48,11 +47,7 @@ fn fill(s: &mut Inner, order: Order) {
     }
 
     if order.buy {
-        let mut shares = order.shares;
-        // 现金不足时下调到可负担的整手数
-        let unit_cost = price * (1.0 + s.fee.buy_rate_approx());
-        let affordable = floor_to_lot((s.cash / unit_cost) as i64, s.lot);
-        shares = shares.min(affordable);
+        let shares = s.fee.buy_shares(s.cash, price, s.lot, order.shares);
         if shares <= 0 {
             return;
         }
@@ -75,7 +70,7 @@ fn fill(s: &mut Inner, order: Order) {
             return;
         }
         let proceeds = shares as f64 * price;
-        let fee = s.fee.sell_cost(proceeds);
+        let fee = s.fee.sell_cost(proceeds, shares);
         let pnl_pct = if s.avg_cost > 0.0 {
             Some((price - s.avg_cost) / s.avg_cost)
         } else {
@@ -116,6 +111,40 @@ mod tests {
     }
 
     #[test]
+    fn us_can_trade_a_single_share_and_pays_sale_fees() {
+        let bars = vec![
+            k("d1", 100.0, 100.0),
+            k("d2", 100.0, 100.0),
+            k("d3", 110.0, 110.0),
+        ];
+        let market = crate::data::Market::US;
+        let ctx = Ctx::new(
+            bars,
+            100.0,
+            &[],
+            market.default_lot(),
+            market,
+            crate::data::Period::Day,
+        );
+        let mut c = ctx.clone();
+        let result = run(&ctx, move || {
+            if c.date() == "d1" {
+                let n = c.max_shares();
+                assert_eq!(n, 1);
+                c.buy(100.0, n);
+            } else if c.date() == "d2" {
+                assert_eq!(c.cash(), 0.0);
+                c.sell(100.0, 1);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result.trades.len(), 2);
+        assert_eq!(result.trades[0].shares, 1);
+        assert!((result.metrics.final_value - (110.0 - 0.002266 - 0.000195)).abs() < 1e-9);
+    }
+
+    #[test]
     fn buy_fills_next_open_and_realizes_pnl() {
         let klines = vec![
             k("d1", 10.0, 10.0),
@@ -127,7 +156,7 @@ mod tests {
             100_000.0,
             &[],
             100,
-            crate::engine::rules::FeeModel::a_share(),
+            crate::data::Market::SH,
             crate::data::Period::Day,
         );
         let mut bar = 0;

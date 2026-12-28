@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{functions::FunctionFlags, params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::models::{normalize_code, Fundamental, KLine, Market, Period, Position, Stock, Trade};
+use super::{normalize_code, Currency, Fundamental, KLine, Market, Period, Position, Stock, Trade};
 
 pub struct Store {
     conn: Connection,
@@ -25,6 +25,17 @@ impl Store {
     pub fn open(path: PathBuf) -> Result<Store> {
         let conn = Connection::open(&path)
             .with_context(|| format!("无法打开数据库 {}", path.display()))?;
+        // 旧版持仓直接保存输入（如 700 和 hk00700）。在查询和 FIFO 匹配时
+        // 统一别名，不改写交易流水或重建数据库。
+        conn.create_scalar_function(
+            "stock_code",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let raw: String = ctx.get(0)?;
+                Ok(normalize_code(&raw).map_or(raw, |(code, _)| code))
+            },
+        )?;
         let store = Store { conn };
         store.init_schema()?;
         Ok(store)
@@ -133,29 +144,16 @@ impl Store {
 
     // ---- stocks ----
 
-    pub fn add_stock(&self, stock: &Stock) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO stocks (code, name, market, added_at, lot_size)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                stock.code,
-                stock.name,
-                stock.market.as_str(),
-                stock.added_at,
-                stock.lot_size
-            ],
+    pub fn remove_stock(&mut self, code: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute("DELETE FROM stocks WHERE code = ?1", params![code])?;
+        tx.execute("DELETE FROM klines WHERE code = ?1", params![code])?;
+        tx.execute("DELETE FROM fundamentals WHERE code = ?1", params![code])?;
+        tx.execute(
+            "DELETE FROM meta WHERE key LIKE ?1",
+            params![format!("kline.source:{code}:%")],
         )?;
-        Ok(())
-    }
-
-    pub fn remove_stock(&self, code: &str) -> Result<bool> {
-        let n = self
-            .conn
-            .execute("DELETE FROM stocks WHERE code = ?1", params![code])?;
-        self.conn
-            .execute("DELETE FROM klines WHERE code = ?1", params![code])?;
-        self.conn
-            .execute("DELETE FROM fundamentals WHERE code = ?1", params![code])?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -185,9 +183,66 @@ impl Store {
 
     // ---- klines ----
 
-    pub fn upsert_klines(&mut self, klines: &[KLine], period: Period) -> Result<usize> {
+    pub fn upsert_klines(
+        &mut self,
+        klines: &[KLine],
+        period: Period,
+        source: &str,
+    ) -> Result<usize> {
+        self.save_klines(None, klines, period, source)
+    }
+
+    /// 首次添加和重复添加时，股票信息、K 线及其来源要么同时更新，要么全部回滚。
+    pub fn add_stock(
+        &mut self,
+        stock: &Stock,
+        klines: &[KLine],
+        period: Period,
+        source: &str,
+    ) -> Result<usize> {
+        self.save_klines(Some(stock), klines, period, source)
+    }
+
+    fn save_klines(
+        &mut self,
+        stock: Option<&Stock>,
+        klines: &[KLine],
+        period: Period,
+        source: &str,
+    ) -> Result<usize> {
         let klt = period.tag();
         let tx = self.conn.transaction()?;
+        if let Some(s) = stock {
+            tx.execute(
+                "INSERT INTO stocks (code, name, market, added_at, lot_size)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(code) DO UPDATE SET name=excluded.name, market=excluded.market,
+                    lot_size=excluded.lot_size",
+                params![s.code, s.name, s.market.as_str(), s.added_at, s.lot_size],
+            )?;
+        }
+        // 美股可能因拆股或分红整段重新复权。写入前核对重叠区间里已有的每个
+        // 交易日，不允许在新价格序列中间留下旧价格。增量更新通常只查两天。
+        if let (Some(first), Some(last)) = (klines.first(), klines.last()) {
+            if period == Period::Day
+                && normalize_code(&first.code).is_some_and(|(_, m)| m == Market::US)
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT date FROM klines WHERE code = ?1 AND klt = 'd'
+                    AND date BETWEEN ?2 AND ?3 ORDER BY date",
+                )?;
+                let mut dates = stmt.query(params![first.code, first.date, last.date])?;
+                let mut incoming = klines.iter();
+                while let Some(row) = dates.next()? {
+                    let date = row.get::<_, String>(0)?;
+                    anyhow::ensure!(
+                        incoming.any(|k| k.date == date),
+                        "{} 更新缺少原交易日 {date}，保留原日K",
+                        first.code
+                    );
+                }
+            }
+        }
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO klines
@@ -200,6 +255,12 @@ impl Store {
                     k.turnover
                 ])?;
             }
+        }
+        if let Some(first) = klines.first() {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key,value) VALUES (?1,?2)",
+                params![format!("kline.source:{}:{klt}", first.code), source],
+            )?;
         }
         tx.commit()?;
         Ok(klines.len())
@@ -214,6 +275,11 @@ impl Store {
         end: Option<&str>,
     ) -> Result<Vec<KLine>> {
         let klt = period.tag();
+        // 分钟线形如 YYYY-MM-DD HH:MM，裸日期结束值必须包含当天。
+        let end_time = end
+            .filter(|e| period.is_intraday() && e.len() == 10)
+            .map(|e| format!("{e} 23:59:59"));
+        let end = end_time.as_deref().or(end);
         let mut sql = String::from(
             "SELECT code, date, open, high, low, close, volume, amount, turnover
              FROM klines WHERE code = ?1 AND klt = ?2",
@@ -246,13 +312,16 @@ impl Store {
         Ok(out)
     }
 
-    /// 某只股票某周期已存的最新日期，用于增量更新。
-    pub fn latest_kline_date(&self, code: &str, period: Period) -> Result<Option<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT MAX(date) FROM klines WHERE code = ?1 AND klt = ?2")?;
-        let date: Option<String> = stmt.query_row(params![code, period.tag()], |row| row.get(0))?;
-        Ok(date)
+    pub fn kline_source(&self, code: &str, period: Period) -> Result<Option<String>> {
+        self.get_meta(&format!("kline.source:{code}:{}", period.tag()))
+    }
+
+    /// 最后一根日线可能仍在交易，倒数第二根才适合作为复权比较基点。
+    pub fn previous_daily_close(&self, code: &str) -> Result<Option<(String, f64)>> {
+        Ok(self.conn.query_row(
+            "SELECT date,close FROM klines WHERE code=?1 AND klt='d' ORDER BY date DESC LIMIT 1 OFFSET 1",
+            params![code], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
     }
 
     pub fn kline_count(&self, code: &str, period: Period) -> Result<i64> {
@@ -283,9 +352,14 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO fundamentals
+                "INSERT INTO fundamentals
                  (code, date, pe_ttm, pb_mrq, ps_ttm, total_mv)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(code,date) DO UPDATE SET
+                    pe_ttm=coalesce(excluded.pe_ttm,pe_ttm),
+                    pb_mrq=coalesce(excluded.pb_mrq,pb_mrq),
+                    ps_ttm=coalesce(excluded.ps_ttm,ps_ttm),
+                    total_mv=coalesce(excluded.total_mv,total_mv)",
             )?;
             for f in rows {
                 stmt.execute(params![
@@ -360,22 +434,28 @@ impl Store {
     // ---- portfolio ----
 
     pub fn add_position(
-        &self,
+        &mut self,
         code: &str,
         price: f64,
         quantity: i64,
         date: &str,
         note: Option<&str>,
     ) -> Result<()> {
-        self.conn.execute(
+        anyhow::ensure!(
+            price.is_finite() && price > 0.0 && quantity > 0,
+            "买入价和股数必须为正"
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO portfolio (code, price, quantity, date, note) VALUES (?1,?2,?3,?4,?5)",
             params![code, price, quantity, date, note],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO trades (code, action, price, quantity, date, note)
              VALUES (?1,'buy',?2,?3,?4,?5)",
             params![code, price, quantity, date, note],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -383,9 +463,12 @@ impl Store {
     /// add→remove 因此对账本无残留;若曾部分卖出,卖出记录(及其已实现盈亏)仍保留。
     pub fn remove_position(&mut self, code: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        let n = tx.execute("DELETE FROM portfolio WHERE code = ?1", params![code])?;
+        let n = tx.execute(
+            "DELETE FROM portfolio WHERE stock_code(code) = ?1",
+            params![code],
+        )?;
         tx.execute(
-            "DELETE FROM trades WHERE code = ?1 AND action = 'buy'",
+            "DELETE FROM trades WHERE stock_code(code) = ?1 AND action = 'buy'",
             params![code],
         )?;
         tx.commit()?;
@@ -404,6 +487,7 @@ impl Store {
         date: &str,
         note: Option<&str>,
     ) -> Result<SellOutcome> {
+        anyhow::ensure!(price.is_finite() && price > 0.0, "卖出价必须为正");
         if quantity <= 0 {
             return Err(anyhow!("卖出数量必须为正,收到 {}", quantity));
         }
@@ -411,7 +495,7 @@ impl Store {
         // 现有批次(FIFO:按建仓日、再按 id 升序)。
         let lots: Vec<(i64, f64, i64)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, price, quantity FROM portfolio WHERE code = ?1 ORDER BY date ASC, id ASC",
+                "SELECT id, price, quantity FROM portfolio WHERE stock_code(code) = ?1 ORDER BY date ASC, id ASC",
             )?;
             let rows = stmt.query_map(params![code], |r| {
                 Ok((
@@ -492,38 +576,30 @@ impl Store {
 
     /// 现金余额(手动维护,不随买卖自动增减)。未设置/损坏/非有限值均返回 None,
     /// 避免 NaN/Inf 污染仪表盘总资产。
-    pub fn get_cash(&self) -> Result<Option<f64>> {
+    pub fn get_cash(&self, currency: Currency) -> Result<Option<f64>> {
         Ok(self
-            .get_meta("cash")?
+            .get_meta(cash_key(currency))?
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite()))
     }
 
-    pub fn set_cash(&self, amount: f64) -> Result<()> {
-        self.set_meta("cash", &amount.to_string())
+    pub fn set_cash(&self, currency: Currency, amount: f64) -> Result<()> {
+        self.set_meta(cash_key(currency), &amount.to_string())
     }
 
-    /// 已实现盈亏合计。code=None 为全部,Some 为单只。
-    pub fn realized_pnl(&self, code: Option<&str>) -> Result<f64> {
-        let sum: f64 = match code {
-            Some(c) => self.conn.query_row(
-                "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE action='sell' AND code=?1",
-                params![c],
-                |r| r.get(0),
-            )?,
-            None => self.conn.query_row(
-                "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE action='sell'",
-                [],
-                |r| r.get(0),
-            )?,
-        };
-        Ok(sum)
+    /// 单只标的的已实现盈亏。跨代码汇总必须先按币种分组。
+    pub fn realized_pnl(&self, code: &str) -> Result<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE action='sell' AND stock_code(code)=?1",
+            params![code],
+            |r| r.get(0),
+        )?)
     }
 
     /// 按代码分组的已实现盈亏。仪表盘一次取全表,避免每只持仓查一次库。
     pub fn realized_by_code(&self) -> Result<HashMap<String, f64>> {
         let mut stmt = self.conn.prepare(
-            "SELECT code, COALESCE(SUM(pnl),0) FROM trades WHERE action='sell' GROUP BY code",
+            "SELECT stock_code(code), COALESCE(SUM(pnl),0) FROM trades WHERE action='sell' GROUP BY stock_code(code)",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
         let mut out = HashMap::new();
@@ -539,15 +615,15 @@ impl Store {
     /// 按最后卖出日倒序。
     pub fn closed_positions(&self) -> Result<Vec<ClosedPosition>> {
         let mut stmt = self.conn.prepare(
-            "SELECT code,
+            "SELECT stock_code(code) AS ticker,
                     COALESCE(SUM(pnl),0),
                     COALESCE(SUM(cost_basis * quantity),0),
                     COALESCE(SUM(quantity),0),
                     MAX(date)
              FROM trades
-             WHERE action='sell' AND code NOT IN (SELECT code FROM portfolio)
-             GROUP BY code
-             ORDER BY MAX(date) DESC, code",
+             WHERE action='sell' AND stock_code(code) NOT IN (SELECT stock_code(code) FROM portfolio)
+             GROUP BY ticker
+             ORDER BY MAX(date) DESC, ticker",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ClosedPosition {
@@ -568,7 +644,7 @@ impl Store {
     pub fn list_positions(&self) -> Result<Vec<Position>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, code, price, quantity, date, note FROM portfolio ORDER BY date")?;
+            .prepare("SELECT id, stock_code(code), price, quantity, date, note FROM portfolio ORDER BY date, id")?;
         let rows = stmt.query_map([], |row| {
             Ok(Position {
                 id: row.get(0)?,
@@ -588,7 +664,7 @@ impl Store {
 
     pub fn list_trades(&self) -> Result<Vec<Trade>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, code, action, price, quantity, date, note, cost_basis, pnl
+            "SELECT id, stock_code(code), action, price, quantity, date, note, cost_basis, pnl
              FROM trades ORDER BY date, id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -609,6 +685,14 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+}
+
+fn cash_key(currency: Currency) -> &'static str {
+    match currency {
+        Currency::Cny => "cash", // 继续使用旧库余额
+        Currency::Hkd => "cash.HKD",
+        Currency::Usd => "cash.USD",
     }
 }
 
@@ -690,6 +774,44 @@ mod tests {
     }
 
     #[test]
+    fn legacy_aliases_share_fifo_and_do_not_rewrite_history() {
+        let mut db = mem_store();
+        // 模拟旧版曾按原始输入写入的不同批次。
+        db.add_position("hk700", 310.0, 100, "2026-01-02", None)
+            .unwrap();
+        db.add_position("00700", 320.0, 100, "2026-01-03", None)
+            .unwrap();
+        let sale = db
+            .sell_position("00700", 330.0, 150, "2026-01-05", None)
+            .unwrap();
+        assert_eq!(sale.realized_pnl, 2500.0);
+        assert_eq!(held_qty(&db, "00700"), 50);
+        assert!(db.closed_positions().unwrap().is_empty());
+        assert_eq!(db.list_trades().unwrap()[0].code, "00700");
+        let raw: String = db
+            .conn
+            .query_row("SELECT code FROM trades WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, "hk700");
+        db.sell_position("00700", 330.0, 50, "2026-01-06", None)
+            .unwrap();
+        assert_eq!(db.closed_positions().unwrap()[0].realized_pnl, 3000.0);
+        assert_eq!(db.realized_by_code().unwrap()["00700"], 3000.0);
+    }
+
+    #[test]
+    fn cash_balances_maintain_legacy_cny() {
+        let db = mem_store();
+        db.set_meta("cash", "500").unwrap();
+        assert_eq!(db.get_cash(Currency::Usd).unwrap(), None);
+        db.set_cash(Currency::Usd, 123.0).unwrap();
+        db.set_cash(Currency::Hkd, 321.0).unwrap();
+        assert_eq!(db.get_cash(Currency::Cny).unwrap(), Some(500.0));
+        assert_eq!(db.get_cash(Currency::Usd).unwrap(), Some(123.0));
+        assert_eq!(db.get_cash(Currency::Hkd).unwrap(), Some(321.0));
+    }
+
+    #[test]
     fn sell_partial_then_full() {
         let mut s = mem_store();
         s.add_position("600000", 10.0, 100, "2024-01-01", None)
@@ -703,7 +825,7 @@ mod tests {
         assert_eq!(o.sold_qty, 40);
         assert_eq!(o.remaining_qty, 60);
         assert_eq!(held_qty(&s, "600000"), 60);
-        assert!((s.realized_pnl(Some("600000")).unwrap() - 80.0).abs() < 1e-9);
+        assert!((s.realized_pnl("600000").unwrap() - 80.0).abs() < 1e-9);
 
         // 卖光剩余,持仓清空,累计已实现盈亏 = 80 + 120。
         let o2 = s
@@ -712,7 +834,7 @@ mod tests {
         assert!((o2.realized_pnl - 120.0).abs() < 1e-9);
         assert_eq!(o2.remaining_qty, 0);
         assert_eq!(held_qty(&s, "600000"), 0);
-        assert!((s.realized_pnl(None).unwrap() - 200.0).abs() < 1e-9);
+        assert!((s.realized_pnl("600000").unwrap() - 200.0).abs() < 1e-9);
     }
 
     #[test]
@@ -732,7 +854,7 @@ mod tests {
         // 未卖出过的代码不出现(调用方按缺省 0 处理)。
         assert!(!m.contains_key("300001"));
         // 与逐只查询一致。
-        assert!((m["600000"] - s.realized_pnl(Some("600000")).unwrap()).abs() < 1e-9);
+        assert!((m["600000"] - s.realized_pnl("600000").unwrap()).abs() < 1e-9);
     }
 
     #[test]
@@ -779,7 +901,7 @@ mod tests {
         s.add_position("600000", 11.0, 100, "2024-04-01", None)
             .unwrap();
         assert!(s.closed_positions().unwrap().is_empty());
-        assert!((s.realized_pnl(Some("600000")).unwrap() - 200.0).abs() < 1e-9);
+        assert!((s.realized_pnl("600000").unwrap() - 200.0).abs() < 1e-9);
     }
 
     #[test]
@@ -798,7 +920,7 @@ mod tests {
             .is_err()); // 非正数
                         // 事务回滚:持仓与已实现盈亏均未变化。
         assert_eq!(held_qty(&s, "600000"), 100);
-        assert!((s.realized_pnl(None).unwrap()).abs() < 1e-9);
+        assert!((s.realized_pnl("600000").unwrap()).abs() < 1e-9);
     }
 
     #[test]
@@ -844,7 +966,7 @@ mod tests {
             .unwrap();
         assert!((o2.realized_pnl - 1000.0).abs() < 1e-9); // 消耗 100@20:30*100 - 2000
                                                           // 总卖出额 6000 − 总买入成本 3000 = 3000(旧的加权平均口径会错算成 2500)。
-        assert!((s.realized_pnl(None).unwrap() - 3000.0).abs() < 1e-9);
+        assert!((s.realized_pnl("600000").unwrap() - 3000.0).abs() < 1e-9);
         assert_eq!(held_qty(&s, "600000"), 0);
     }
 
@@ -873,7 +995,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!((s.realized_pnl(Some("600000")).unwrap() - 80.0).abs() < 1e-9);
+        assert!((s.realized_pnl("600000").unwrap() - 80.0).abs() < 1e-9);
         assert_eq!(held_qty(&s, "600000"), 0);
     }
 

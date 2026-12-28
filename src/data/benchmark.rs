@@ -1,11 +1,5 @@
-//! 基准指数取数。指数不能走 infer_market(000300 会被判成深市,实为沪市 secid
-//! 1.000300),也不走三源故障切换(腾讯/新浪对指数代码无效),而是别名硬编码
-//! market 后直连东财 kline 接口。取数失败时返回 None,由调用方降级(跳过基准对比)。
-
-use super::eastmoney::Eastmoney;
-use super::models::{normalize_code, KLine, Market, Period};
-use super::source::KlineSource;
-use super::Store;
+//! 指数别名和缓存。000001 等代码与股票重名，指数缓存必须包含市场和类型。
+use super::{normalize_code, source, KLine, Market, Period, Store};
 
 /// 把用户输入(别名或代码)解析为 (指数代码, 显示名, 市场)。未知返回 None。
 pub fn resolve(input: &str) -> Option<(&'static str, &'static str, Market)> {
@@ -18,6 +12,15 @@ pub fn resolve(input: &str) -> Option<(&'static str, &'static str, Market)> {
         "sz" | "399001" | "深证成指" | "深证" => ("399001", "深证成指", Market::SZ),
         "cyb" | "399006" | "创业板指" | "创业板" => ("399006", "创业板指", Market::SZ),
         "kc50" | "000688" | "科创50" => ("000688", "科创50", Market::SH),
+        "sp500" | "spx" | "^gspc" | ".inx" | "标普500" => (".INX", "标普500", Market::US),
+        "nasdaq" | "ixic" | "^ixic" | ".ixic" | "纳斯达克" | "纳指" => {
+            (".IXIC", "纳斯达克综合", Market::US)
+        }
+        "ndx" | "nasdaq100" | "^ndx" | ".ndx" | "纳斯达克100" => {
+            (".NDX", "纳斯达克100", Market::US)
+        }
+        "dji" | "djia" | "^dji" | ".dji" | "道琼斯" => (".DJI", "道琼斯工业", Market::US),
+        "hsi" | "^hsi" | "恒指" | "恒生指数" => ("HSI", "恒生指数", Market::HK),
         _ => return None,
     };
     Some(r)
@@ -25,10 +28,12 @@ pub fn resolve(input: &str) -> Option<(&'static str, &'static str, Market)> {
 
 /// 按标的代码/市场自动选默认基准别名(供持仓基准对比,可被 --benchmark 覆盖)。
 /// 科创板股票 688* / 科创板 ETF 588*·589* → 科创50;创业板 3* → 创业板指;其余 → 沪深300。
-/// 港股暂无内置指数基准,返回 None(调用方跳过对比)。
+/// 港股默认恒生指数，美股默认标普500。
 pub fn benchmark_for(code: &str, market: Market) -> Option<&'static str> {
-    if market == Market::HK {
-        return None;
+    match market {
+        Market::HK => return Some("hsi"),
+        Market::US => return Some("sp500"),
+        Market::SH | Market::SZ => {}
     }
     if code.starts_with("688") || code.starts_with("588") || code.starts_with("589") {
         Some("kc50")
@@ -74,43 +79,87 @@ fn parse_exchange_prefix(input: &str) -> Option<(String, Market)> {
         .then(|| (rest.to_string(), market))
 }
 
-/// 取基准日K:先读本地库,不足则直连东财(硬编码 market)并缓存回库。
-/// 返回 (代码, 名称, 日K)。任何环节失败/为空返回 None。
+pub fn is_index(code: &str, market: Market) -> bool {
+    resolve(code).is_some_and(|(c, _, m)| c == code && m == market)
+        || normalize_code(code).is_none_or(|(_, m)| m != market)
+}
+
+pub fn cache_key(code: &str, market: Market) -> String {
+    format!("index:{}:{code}", market.as_str())
+}
+
+/// 对比交易日（分钟线为当地时刻）而不是只看起止值。两次回测可能分别
+/// 缓存了年初和年末，不能将中间缺失的几个月直接当成指数横盘。
+fn covers(bars: &[KLine], dates: &[String]) -> bool {
+    let mut bars = bars.iter();
+    dates.len() >= 2
+        && dates
+            .iter()
+            .all(|date| bars.any(|b| b.date == *date && b.close > 0.0))
+}
+
 pub async fn fetch(
     store: &mut Store,
     input: &str,
-    start: Option<&str>,
-    end: Option<&str>,
+    period: Period,
+    dates: &[String],
 ) -> Option<(String, String, Vec<KLine>)> {
     let (code, name, market) = resolve(input)?;
-
-    if let Ok(ks) = store.get_klines(code, Period::Day, start, end) {
-        if ks.len() >= 2 {
-            return Some((code.to_string(), name.to_string(), ks));
+    let (start, end) = (dates.first()?.as_str(), dates.last()?.as_str());
+    if start >= end {
+        return None;
+    }
+    let key = cache_key(code, market);
+    let mut bars = store
+        .get_klines(&key, period, Some(start), Some(end))
+        .ok()?;
+    if !covers(&bars, dates) {
+        let beg = start.get(..10)?.replace('-', "");
+        let stop = end.get(..10)?.replace('-', "");
+        let mut batch = source::fetch_klines(code, market, period, &beg, &stop)
+            .await
+            .ok()?;
+        for k in &mut batch.bars {
+            k.code.clone_from(&key);
+        }
+        store
+            .upsert_klines(&batch.bars, period, batch.source)
+            .ok()?;
+        bars = store
+            .get_klines(&key, period, Some(start), Some(end))
+            .ok()?;
+        if !covers(&bars, dates) {
+            return None;
         }
     }
-
-    let beg = start
-        .map(|s| s.replace('-', ""))
-        .unwrap_or_else(|| "0".into());
-    let e = end
-        .map(|s| s.replace('-', ""))
-        .unwrap_or_else(|| "20500101".into());
-    match Eastmoney.klines(code, market, Period::Day, &beg, &e).await {
-        Ok((_, ks)) if !ks.is_empty() => {
-            let _ = store.upsert_klines(&ks, Period::Day);
-            let filtered = store
-                .get_klines(code, Period::Day, start, end)
-                .unwrap_or(ks);
-            Some((code.to_string(), name.to_string(), filtered))
-        }
-        _ => None,
-    }
+    Some((code.to_string(), name.to_string(), bars))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_cached_ranges_do_not_cover_the_gap() {
+        let bar = |date: &str| KLine {
+            code: ".INX".into(),
+            date: date.into(),
+            open: 10.0,
+            high: 10.0,
+            low: 10.0,
+            close: 10.0,
+            volume: 0.0,
+            amount: 0.0,
+            turnover: None,
+        };
+        let dates = ["d1".into(), "d2".into(), "d3".into()];
+        assert!(!covers(&[bar("d1"), bar("d3")], &dates));
+        assert!(covers(&[bar("d1"), bar("d2"), bar("d3")], &dates));
+        assert!(covers(
+            &[bar("d0"), bar("d1"), bar("d2"), bar("d3")],
+            &dates
+        ));
+    }
 
     #[test]
     fn benchmark_for_by_board() {
@@ -120,7 +169,23 @@ mod tests {
         assert_eq!(benchmark_for("588000", Market::SH), Some("kc50")); // 科创50 ETF
         assert_eq!(benchmark_for("589850", Market::SH), Some("kc50")); // 科创板 ETF
         assert_eq!(benchmark_for("300750", Market::SZ), Some("cyb")); // 创业板
-        assert_eq!(benchmark_for("00700", Market::HK), None); // 港股暂无内置基准
+        assert_eq!(benchmark_for("00700", Market::HK), Some("hsi"));
+        assert_eq!(benchmark_for("AAPL", Market::US), Some("sp500"));
+    }
+
+    #[test]
+    fn index_aliases_do_not_shadow_explicit_tickers() {
+        assert_eq!(resolve_input("sp500"), Some((".INX".into(), Market::US)));
+        assert_eq!(resolve_input("nasdaq"), Some((".IXIC".into(), Market::US)));
+        assert_eq!(resolve_input("恒生指数"), Some(("HSI".into(), Market::HK)));
+        assert_eq!(resolve_input("US:SH"), Some(("SH".into(), Market::US)));
+        assert_eq!(resolve_input("SH.US"), Some(("SH".into(), Market::US)));
+        assert!(is_index("000001", Market::SH));
+        assert!(!is_index("000001", Market::SZ));
+        assert!(is_index("HSI", Market::HK));
+        assert!(!is_index("HSI", Market::US));
+        assert!(!is_index("SHOP", Market::US));
+        assert_ne!(cache_key("000001", Market::SH), "000001");
     }
 
     #[test]

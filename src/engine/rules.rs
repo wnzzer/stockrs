@@ -1,4 +1,4 @@
-//! 市场交易规则:每手股数取整 + 费用模型。A股与港股规则不同,回测按标的市场选档。
+//! 市场交易规则:每手股数取整 + 费用模型。回测按标的市场选档。
 
 use crate::data::Market;
 
@@ -22,6 +22,8 @@ pub enum FeeModel {
     },
     /// 港股:官方分项 + 券商佣金(可配)。买卖双向都收(含印花)。
     Hk(HkFees),
+    /// 美股固定模拟档，零券商佣金。卖出费用参考 2026 年 4 月费率。
+    Us,
 }
 
 /// 港股费用档(现行官方固定档 + 券商可变佣金)。费率来源 HKEX 官方费用页。
@@ -102,7 +104,8 @@ impl FeeModel {
     pub fn for_market(m: Market) -> FeeModel {
         match m {
             Market::HK => FeeModel::hk(),
-            _ => FeeModel::a_share(),
+            Market::SH | Market::SZ => FeeModel::a_share(),
+            Market::US => FeeModel::Us,
         }
     }
 
@@ -111,11 +114,12 @@ impl FeeModel {
         match self {
             FeeModel::AShare { buy_rate, .. } => notional * buy_rate,
             FeeModel::Hk(h) => h.cost(notional),
+            FeeModel::Us => 0.0,
         }
     }
 
     /// 卖出一笔的费用。
-    pub fn sell_cost(&self, notional: f64) -> f64 {
+    pub fn sell_cost(&self, notional: f64, shares: i64) -> f64 {
         match self {
             FeeModel::AShare {
                 sell_rate,
@@ -123,14 +127,40 @@ impl FeeModel {
                 ..
             } => notional * (sell_rate + stamp_rate),
             FeeModel::Hk(h) => h.cost(notional),
+            FeeModel::Us => {
+                // SEC Section 31 按金额，FINRA TAF 按卖出股数并设单笔上限。
+                let sec = notional * 20.60 / 1_000_000.0;
+                let taf = (shares as f64 * 0.000195).min(9.79);
+                sec + taf
+            }
         }
     }
 
-    /// max_shares 估算用的买入侧近似费率。
+    /// 单标的和组合按相同规则取整。港股印花税向上取整，按费率估算后
+    /// 还需用实付金额核验，避免现金出现小额负数。
+    pub fn buy_shares(&self, cash: f64, price: f64, lot: i64, requested: i64) -> i64 {
+        if price <= 0.0 || cash <= 0.0 || requested <= 0 {
+            return 0;
+        }
+        let lot = lot.max(1);
+        let affordable = (cash / (price * (1.0 + self.buy_rate_approx()))) as i64;
+        let mut shares = floor_to_lot(affordable.min(requested), lot);
+        while shares > 0 {
+            let cost = price * shares as f64;
+            if cost + self.buy_cost(cost) <= cash {
+                break;
+            }
+            shares -= lot;
+        }
+        shares
+    }
+
+    /// 估算可买股数用的买入侧近似费率。
     pub fn buy_rate_approx(&self) -> f64 {
         match self {
             FeeModel::AShare { buy_rate, .. } => *buy_rate,
             FeeModel::Hk(h) => h.approx_rate(),
+            FeeModel::Us => 0.0,
         }
     }
 }
@@ -152,8 +182,27 @@ mod tests {
         // 旧逻辑:买 cost*0.0003,卖 proceeds*(0.0003+0.001)
         let f = FeeModel::a_share();
         assert!((f.buy_cost(100_000.0) - 30.0).abs() < 1e-9);
-        assert!((f.sell_cost(100_000.0) - 130.0).abs() < 1e-9);
+        assert!((f.sell_cost(100_000.0, 1000) - 130.0).abs() < 1e-9);
         assert!((f.buy_rate_approx() - 0.0003).abs() < 1e-12);
+    }
+
+    #[test]
+    fn us_fees_only_on_sale_and_taf_capped() {
+        let f = FeeModel::for_market(Market::US);
+        assert_eq!(f.buy_cost(100_000.0), 0.0);
+        assert_eq!(f.buy_rate_approx(), 0.0);
+        assert!((f.sell_cost(100_000.0, 1000) - 2.255).abs() < 1e-9);
+        assert!((f.sell_cost(1_000_000.0, 100_000) - 30.39).abs() < 1e-9);
+    }
+
+    #[test]
+    fn execution_checks_minimum_lot_and_rounded_fees() {
+        let hk = FeeModel::hk();
+        assert_eq!(hk.buy_shares(1000.0, 1.50, 100, 99), 0);
+        assert_eq!(hk.buy_shares(1000.0, 1.50, 100, 499), 400);
+        assert_eq!(hk.buy_shares(150.50, 1.50, 100, 100), 0);
+        assert_eq!(hk.buy_shares(151.50, 1.50, 100, 100), 100);
+        assert_eq!(FeeModel::Us.buy_shares(150.0, 150.0, 1, 1), 1);
     }
 
     #[test]
@@ -161,7 +210,7 @@ mod tests {
         let f = FeeModel::hk();
         // 官方档双边合计约 0.225%(不含佣金);买卖对称
         let buy = f.buy_cost(100_000.0);
-        let sell = f.sell_cost(100_000.0);
+        let sell = f.sell_cost(100_000.0, 1000);
         assert!((buy - sell).abs() < 1e-9, "港股买卖费用应对称");
         assert!(buy > 100.0 && buy < 130.0, "buy={}", buy); // 约 112.5 + 印花取整
     }

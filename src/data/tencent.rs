@@ -1,9 +1,10 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::models::{KLine, Market, Period, Quote};
 use super::source::{http_client, KlineSource, QuoteSource};
+use super::{KLine, Market, Period, Quote};
+use crate::utils::date::{dash_date, quote_time};
 
 pub struct Tencent;
 
@@ -12,67 +13,90 @@ fn prefix(m: Market) -> &'static str {
         Market::SH => "sh",
         Market::SZ => "sz",
         Market::HK => "hk",
+        Market::US => "us",
     }
 }
 
-/// "YYYYMMDD" -> "YYYY-MM-DD"，"0" -> ""。
-fn dash_date(s: &str) -> String {
-    if s == "0" || s.len() != 8 {
-        return String::new();
-    }
-    format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8])
+async fn quote_text(list: &str) -> Result<String> {
+    let bytes = http_client()?
+        .get(format!("https://qt.gtimg.cn/q={list}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    Ok(encoding_rs::GBK.decode(&bytes).0.into_owned())
 }
 
-/// 解析单条 `v_XXX="1~名称~代码~..."` 的引号内内容为 Quote。
-/// 3 现价,4 昨收,5 今开,6 成交量,33 最高,34 最低,37 成交额,38 换手率(%)
-/// A股成交额单位是万元(×10000);港股 field[37] 已是原始 HKD,不乘。
-fn parse_line(code: &str, inner: &str, is_hk: bool) -> Option<Quote> {
-    let f: Vec<&str> = inner.split('~').collect();
-    if f.len() < 6 || f[3].is_empty() {
-        return None;
+fn record(line: &str) -> Option<(&str, &str)> {
+    let (symbol, rest) = line.trim().strip_prefix("v_")?.split_once('=')?;
+    let (_, quoted) = rest.split_once('"')?;
+    Some((symbol, quoted.rsplit_once('"')?.0))
+}
+
+/// 美股行情只需 usAAPL，日线必须用行情第 2 栏的 AAPL.OQ / BRK.B.N / SPY.AM。
+/// 只拆最后一个点，以免把类别股 BRK.B 截断为 BRK。
+fn us_kline_symbol(code: &str, text: &str) -> Option<String> {
+    let expected = format!("us{code}");
+    let (_, inner) = text
+        .lines()
+        .filter_map(record)
+        .find(|(s, _)| *s == expected)?;
+    let full = inner.split('~').nth(2)?;
+    let (base, venue) = full.rsplit_once('.')?;
+    (base == code && !venue.is_empty() && venue.bytes().all(|b| b.is_ascii_uppercase()))
+        .then(|| format!("us{full}"))
+}
+
+fn as_of(value: &str) -> Option<String> {
+    if value.len() == 14 && value.bytes().all(|b| b.is_ascii_digit()) {
+        let time = format!("{}:{}", &value[8..10], &value[10..12]);
+        quote_time(&dash_date(&value[..8]), &time)
+    } else {
+        let (day, time) = value.split_once(' ')?;
+        quote_time(day, time)
     }
-    let g = |i: usize| f.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-    let price = g(3);
+}
+
+/// 第 37 栏沪深为万元，港美股为原币。美股第 46 栏是英文名，PB 在 51。
+fn parse_line(line: &str) -> Option<Quote> {
+    let (sym, inner) = record(line)?;
+    let market = Market::from_str(&sym.get(..2)?.to_ascii_uppercase())?;
+    let code = &sym[2..];
+    let f: Vec<_> = inner.split('~').collect();
+    let num = |i: usize| f.get(i)?.parse::<f64>().ok().filter(|v| v.is_finite());
+    let g = |i| num(i).unwrap_or(0.0);
+    let price = num(3).filter(|v| *v > 0.0)?;
     let prev_close = g(4);
     let change = price - prev_close;
-    // 腾讯扩展字段(实测反推,与百度日频完全吻合,随价近实时)。A股与港股布局不同:
-    // A股 [39]=市盈率(TTM) [46]=市净率;港股 [57]=PE(TTM) [58]=PB。
-    // 0/缺失 → None;负 PE(亏损,如美团 03690)保留。
-    let val = |i: usize| {
-        f.get(i)
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| *v != 0.0)
-    };
-    let (pe, pb) = if is_hk {
-        (val(57), val(58))
-    } else {
-        (val(39), val(46))
+    let val = |i| num(i).filter(|v| *v != 0.0);
+    let (pe, pb) = match market {
+        Market::SH | Market::SZ => (val(39), val(46)),
+        Market::HK => (val(57), val(58)),
+        Market::US => (val(39), val(51)),
     };
     Some(Quote {
+        market,
+        as_of: f.get(30).and_then(|s| as_of(s)),
         code: code.to_string(),
         name: f[1].to_string(),
         price,
         prev_close,
         open: g(5),
-        high: if f.len() > 33 { g(33) } else { price },
-        low: if f.len() > 34 { g(34) } else { price },
+        high: num(33).unwrap_or(price),
+        low: num(34).unwrap_or(price),
         change,
-        change_pct: if prev_close != 0.0 {
+        change_pct: if prev_close > 0.0 {
             change / prev_close
         } else {
             0.0
         },
         volume: g(6),
-        amount: if f.len() > 37 {
-            if is_hk {
-                g(37)
-            } else {
-                g(37) * 10000.0
-            }
-        } else {
-            0.0
+        amount: match market {
+            Market::SH | Market::SZ => g(37) * 10000.0,
+            Market::HK | Market::US => g(37),
         },
-        turnover: f.get(38).and_then(|s| s.parse::<f64>().ok()),
+        turnover: num(38),
         pe,
         pb,
     })
@@ -85,51 +109,26 @@ impl QuoteSource for Tencent {
     }
 
     async fn quote(&self, code: &str, market: Market) -> Result<Quote> {
-        let mut v = self.quotes(&[(code.to_string(), market)]).await?;
-        v.pop()
+        self.quotes(&[(code.to_string(), market)])
+            .await?
+            .pop()
             .ok_or_else(|| anyhow!("腾讯行情无数据，代码 {} 可能不存在", code))
     }
 
-    /// 腾讯 gtimg 原生支持一次查多只：q=sh600519,sz000858。GBK 编码，~ 分隔。
     async fn quotes(&self, reqs: &[(String, Market)]) -> Result<Vec<Quote>> {
         if reqs.is_empty() {
             return Ok(Vec::new());
         }
         let list = reqs
             .iter()
-            .map(|(c, m)| format!("{}{}", prefix(*m), c))
+            .map(|(c, m)| format!("{}{c}", prefix(*m)))
             .collect::<Vec<_>>()
             .join(",");
-        let bytes = http_client()?
-            .get(format!("https://qt.gtimg.cn/q={list}"))
-            .send()
+        Ok(quote_text(&list)
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        let (text, _, _) = encoding_rs::GBK.decode(&bytes);
-
-        let mut out = Vec::new();
-        for line in text.lines() {
-            // v_sh600519="1~名称~...";
-            let Some(sym) = line
-                .split_once("v_")
-                .and_then(|(_, r)| r.split_once('=').map(|(l, _)| l))
-            else {
-                continue;
-            };
-            let code = sym.get(2..).unwrap_or(sym); // 去掉 sh/sz/hk 前缀
-            let Some(inner) = line
-                .split_once('"')
-                .and_then(|(_, r)| r.rsplit_once('"').map(|(l, _)| l))
-            else {
-                continue;
-            };
-            if let Some(q) = parse_line(code, inner, sym.starts_with("hk")) {
-                out.push(q);
-            }
-        }
-        Ok(out)
+            .lines()
+            .filter_map(parse_line)
+            .collect())
     }
 }
 
@@ -139,8 +138,6 @@ impl KlineSource for Tencent {
         "tencent"
     }
 
-    /// 腾讯前复权日K，支持区间但单次上限约 640 条。分钟线接口(mkline)结构不同,
-    /// 本源只提供日线;分钟线交由故障切换的东财/新浪。
     async fn klines(
         &self,
         code: &str,
@@ -149,53 +146,135 @@ impl KlineSource for Tencent {
         beg: &str,
         end: &str,
     ) -> Result<(String, Vec<KLine>)> {
-        if period.is_intraday() {
-            return Err(anyhow!("腾讯源暂不支持分钟线({})", period.label()));
-        }
-        let sym = format!("{}{}", prefix(market), code);
-        let param = format!("{},day,{},{},640,qfq", sym, dash_date(beg), dash_date(end));
-        let url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get";
-        let resp = http_client()?
+        ensure!(
+            !period.is_intraday(),
+            "腾讯源暂不支持分钟线({})",
+            period.label()
+        );
+        let mut sym = format!("{}{code}", prefix(market));
+        let (endpoint, count) = if market == Market::US {
+            if !code.starts_with('.') {
+                sym = us_kline_symbol(code, &quote_text(&sym).await?)
+                    .ok_or_else(|| anyhow!("腾讯无法确定 {code} 所在交易所"))?;
+            }
+            ("usfqkline", 1000)
+        } else {
+            ("fqkline", 640)
+        };
+        let (beg, end) = (dash_date(beg), dash_date(end));
+        let param = format!("{sym},day,{beg},{end},{count},qfq");
+        let url = format!("https://web.ifzq.gtimg.cn/appstock/app/{endpoint}/get");
+        let json: Value = http_client()?
             .get(url)
-            .query(&[("param", param.as_str())])
+            .query(&[("param", param)])
             .send()
             .await?
             .error_for_status()?
-            .text()
-            .await?;
+            .json()
+            .await
+            .context("解析腾讯K线响应失败")?;
+        parse_klines(&json, &sym, code, &beg, &end)
+    }
+}
 
-        let json: Value = serde_json::from_str(&resp).context("解析腾讯K线响应失败")?;
-        let node = json
-            .get("data")
-            .and_then(|d| d.get(&sym))
-            .ok_or_else(|| anyhow!("腾讯K线返回空，代码 {} 可能不存在", code))?;
-        let arr = node
-            .get("qfqday")
-            .or_else(|| node.get("day"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("腾讯K线缺少日K字段，代码 {}", code))?;
-
-        let mut out = Vec::with_capacity(arr.len());
-        for row in arr {
-            let c = row.as_array();
-            let Some(c) = c else { continue };
-            if c.len() < 6 {
-                continue;
+fn parse_klines(
+    json: &Value,
+    sym: &str,
+    code: &str,
+    beg: &str,
+    end: &str,
+) -> Result<(String, Vec<KLine>)> {
+    let node = &json["data"][sym];
+    let arr = node
+        .get("qfqday")
+        .or_else(|| node.get("day"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("腾讯K线缺少日K字段，代码 {code}"))?;
+    let name = node["qt"][sym][1].as_str().unwrap_or_default().to_string();
+    // usfqkline 实测忽略起始日期，增量更新要自行裁剪。
+    let bars = arr
+        .iter()
+        .filter_map(|row| {
+            let date = row[0].as_str()?;
+            if date.len() != 10
+                || (!beg.is_empty() && date < beg)
+                || (!end.is_empty() && date > end)
+            {
+                return None;
             }
-            let s = |i: usize| c[i].as_str().unwrap_or("");
-            let n = |i: usize| s(i).parse::<f64>().unwrap_or(0.0);
-            out.push(KLine {
+            let n = |i: usize| {
+                row[i]
+                    .as_str()?
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+            };
+            Some(KLine {
                 code: code.to_string(),
-                date: s(0).to_string(),
-                open: n(1),
-                close: n(2),
-                high: n(3),
-                low: n(4),
-                volume: n(5),
-                amount: 0.0,
-                turnover: None,
-            });
+                date: date.to_string(),
+                open: n(1)?,
+                close: n(2)?,
+                high: n(3)?,
+                low: n(4)?,
+                volume: n(5).unwrap_or_default(),
+                amount: n(8).unwrap_or_default(),
+                turnover: n(7),
+            })
+        })
+        .collect();
+    Ok((name, bars))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn us_venue_and_share_class() {
+        for (ticker, full) in [("AAPL", "AAPL.OQ"), ("BRK.B", "BRK.B.N"), ("SPY", "SPY.AM")] {
+            let line = format!(r#"v_us{ticker}="200~名称~{full}~345.67~342.43~343.58~12929927";"#);
+            assert_eq!(us_kline_symbol(ticker, &line), Some(format!("us{full}")));
+            let q = parse_line(&line).unwrap();
+            assert_eq!(q.market, Market::US);
+            assert_eq!(q.code, ticker);
+            assert_eq!(q.volume, 12929927.0);
+            assert!(q.pb.is_none());
         }
-        Ok((String::new(), out))
+        assert!(us_kline_symbol("V", r#"v_usV="200~错~OTHER.N";"#).is_none());
+        assert!(parse_line(r#"v_usV="200~V~V.N~NaN";"#).is_none());
+    }
+
+    #[test]
+    fn us_quote_layout_and_currency() {
+        let mut f = vec![""; 52];
+        f[3] = "98";
+        f[4] = "100";
+        f[30] = "2026-12-24 13:00:01";
+        f[37] = "321";
+        f[39] = "-9";
+        f[46] = "Apple Inc.";
+        f[51] = "12.5";
+        let line = format!(r#"v_usAAPL="{}";"#, f.join("~"));
+        let q = parse_line(&line).unwrap();
+        assert_eq!(q.as_of.as_deref(), Some("2026-12-24 13:00"));
+        assert_eq!(as_of("20261228154707").as_deref(), Some("2026-12-28 15:47"));
+        assert_eq!(
+            (q.pe, q.pb, q.amount, q.change_pct),
+            (Some(-9.0), Some(12.5), 321.0, -0.02)
+        );
+    }
+
+    #[test]
+    fn daily_range_is_inclusive_even_when_provider_ignores_begin() {
+        let j = serde_json::json!({"data":{"usBRK.B.N":{"qfqday":[
+            ["2025-01-02","1","2","3","1","42"],["2025-01-03","2","3","4","1","52"],
+            ["2025-01-06","1","2","3","1","99"]
+        ]}}});
+        let (_, k) = parse_klines(&j, "usBRK.B.N", "BRK.B", "2025-01-03", "2025-01-03").unwrap();
+        assert_eq!(k.len(), 1);
+        assert_eq!(
+            (k[0].code.as_str(), k[0].close, k[0].volume),
+            ("BRK.B", 3.0, 52.0)
+        );
     }
 }

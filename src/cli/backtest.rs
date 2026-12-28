@@ -4,15 +4,15 @@ use anyhow::{anyhow, bail, Result};
 use comfy_table::Table;
 use rhai::Scope;
 
+use super::stock_input;
 use crate::data::benchmark;
-use crate::data::models::normalize_code;
-use crate::data::{KLine, Market, Store};
+use crate::data::{Currency, KLine, Market, Store};
 use crate::engine::context::TradeRec;
 use crate::engine::metrics::{Benchmark, Metrics};
 use crate::engine::portfolio::{self, PfTrade, PortfolioCtx, PortfolioResult, StockData};
-use crate::engine::{self, Ctx, FeeModel};
+use crate::engine::{self, Ctx};
 use crate::strategy::Strategy;
-use crate::utils::format::{money, pad_end};
+use crate::utils::format::{char_width, money, pad_end};
 
 /// 参数组合数上限，避免网格爆炸。
 const MAX_COMBOS: usize = 200;
@@ -25,6 +25,7 @@ pub async fn run(
     stock: Option<String>,
     stocks: Vec<String>,
     universe: bool,
+    currency: Option<Currency>,
     start: Option<String>,
     end: Option<String>,
     capital: f64,
@@ -51,7 +52,12 @@ pub async fn run(
 
     if is_portfolio {
         let codes: Vec<String> = if universe {
-            store.list_stocks()?.into_iter().map(|s| s.code).collect()
+            store
+                .list_stocks()?
+                .into_iter()
+                .filter(|s| currency.is_none_or(|c| c == s.market.currency()))
+                .map(|s| s.code)
+                .collect()
         } else {
             stocks
         };
@@ -89,12 +95,14 @@ async fn run_single(
     optimize: Option<String>,
     period: crate::data::Period,
 ) -> Result<()> {
-    let (code, market) = normalize_code(&code).ok_or_else(|| anyhow!("无法识别的代码 {}", code))?;
+    let (code, market) = stock_input(&code)?;
     let stock = store.get_stock(&code)?;
-    let lot = stock.as_ref().map(|s| s.lot_size).unwrap_or(100);
+    let lot = stock
+        .as_ref()
+        .map(|s| s.lot_size)
+        .unwrap_or_else(|| market.default_lot());
     let name = stock.map(|s| s.name).unwrap_or_else(|| code.clone());
-    let fee = FeeModel::for_market(market);
-    let ccy = if market == Market::HK { "HK$" } else { "¥" };
+    let ccy = market.currency().symbol();
     let klines = store.get_klines(&code, period, start.as_deref(), end.as_deref())?;
     if klines.len() < 2 {
         bail!(
@@ -109,7 +117,7 @@ async fn run_single(
         );
     }
     // 基本面(缺失则全 NaN,不影响回测);参数扫描各 combo 复用同一份。
-    let funda = store.get_fundamentals(&code, start.as_deref(), end.as_deref())?;
+    let funda = store.get_fundamentals(&code, None, end.as_deref())?;
     let dates: Vec<String> = klines.iter().map(|k| k.date.clone()).collect();
     let period_start = dates.first().cloned().unwrap_or_default();
     let period_end = dates.last().cloned().unwrap_or_default();
@@ -117,20 +125,12 @@ async fn run_single(
     let strat_name = strategy.name();
 
     if grid.is_empty() {
-        let ctx = Ctx::new(klines, capital, &funda, lot, fee.clone(), period);
+        let ctx = Ctx::new(klines, capital, &funda, lot, market, period);
         let result = run_single_ctx(&ctx, &strategy)?;
         let strat_equity = ctx.equity_curve();
-        let bench = fetch_bench_equity(
-            store,
-            benchmark.as_deref(),
-            &dates,
-            capital,
-            start.as_deref(),
-            end.as_deref(),
-        )
-        .await;
+        let bench = fetch_bench_equity(store, benchmark.as_deref(), &dates, capital, period).await;
         let bench_stats = bench.map(|(n, c, be)| {
-            engine::compute_benchmark(n, c, &strat_equity, &be, period.bars_per_year())
+            engine::compute_benchmark(n, c, &strat_equity, &be, period.bars_per_year(market))
         });
         print_single_report(
             &strat_name,
@@ -151,7 +151,7 @@ async fn run_single(
                 combo.clone(),
                 &funda,
                 lot,
-                fee.clone(),
+                market,
                 period,
             );
             let result = run_single_ctx(&ctx, &strategy)?;
@@ -159,7 +159,7 @@ async fn run_single(
         }
         print_scan_report(
             &strat_name,
-            &format!("{} {}", code, name),
+            &format!("{} {} ({})", code, name, market.currency()),
             &period_start,
             &period_end,
             grid,
@@ -168,6 +168,28 @@ async fn run_single(
         );
     }
     Ok(())
+}
+
+/// 先校验整个输入，缺少本地数据时也不能悄悄把跨币种组合变成单一币种。
+fn portfolio_codes(inputs: &[String]) -> Result<(Vec<String>, Market)> {
+    let mut codes = Vec::new();
+    let mut first: Option<Market> = None;
+    for input in inputs {
+        let (code, market) = stock_input(input)?;
+        let base = *first.get_or_insert(market);
+        if base.currency() != market.currency() {
+            bail!(
+                "组合回测不能混用 {} 和 {}，请按币种分开跑，或用 --universe --currency {}",
+                base.currency(),
+                market.currency(),
+                market.currency()
+            );
+        }
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    Ok((codes, first.ok_or_else(|| anyhow!("组合为空"))?))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,22 +207,20 @@ async fn run_portfolio(
     period: crate::data::Period,
 ) -> Result<()> {
     let mut data: Vec<StockData> = Vec::new();
-    let mut markets: Vec<Market> = Vec::new();
-    for input in &codes {
-        let Some((code, market)) = normalize_code(input) else {
-            eprintln!("跳过 {}：无法识别的代码", input);
-            continue;
-        };
+    let (codes, market) = portfolio_codes(&codes)?;
+    for code in codes {
         let stock = store.get_stock(&code)?;
-        let lot = stock.as_ref().map(|s| s.lot_size).unwrap_or(100);
+        let lot = stock
+            .as_ref()
+            .map(|s| s.lot_size)
+            .unwrap_or_else(|| market.default_lot());
         let name = stock.map(|s| s.name).unwrap_or_else(|| code.clone());
         let ks = store.get_klines(&code, period, start.as_deref(), end.as_deref())?;
         if ks.len() < 2 {
             eprintln!("跳过 {}：本地{}数据不足", code, period.label());
             continue;
         }
-        let funda = store.get_fundamentals(&code, start.as_deref(), end.as_deref())?;
-        markets.push(market);
+        let funda = store.get_fundamentals(&code, None, end.as_deref())?;
         data.push(StockData {
             code,
             name,
@@ -212,45 +232,30 @@ async fn run_portfolio(
     if data.is_empty() {
         bail!("组合中无可用股票数据，请先 data add / update");
     }
-    // 货币隔离:同一组合不能混 A股(CNY)与港股(HKD)。
-    let has_hk = markets.contains(&Market::HK);
-    let has_cny = markets.iter().any(|m| *m != Market::HK);
-    if has_hk && has_cny {
-        bail!("港股(HKD)与 A股(CNY)不能在同一组合回测(货币不同),请分开跑");
-    }
-    let fee = FeeModel::for_market(if has_hk { Market::HK } else { Market::SH });
-    let ccy = if has_hk { "HK$" } else { "¥" };
+    let ccy = market.currency().symbol();
     let strategy = Strategy::load_portfolio(script)?;
     let strat_name = strategy.name();
 
     if grid.is_empty() {
-        let ctx = PortfolioCtx::new(data, capital, HashMap::new(), fee.clone(), period);
+        let ctx = PortfolioCtx::new(data, capital, HashMap::new(), market, period);
         let dates = ctx.dates();
         let result = run_portfolio_ctx(&ctx, &strategy)?;
-        let bench = fetch_bench_equity(
-            store,
-            benchmark.as_deref(),
-            &dates,
-            capital,
-            start.as_deref(),
-            end.as_deref(),
-        )
-        .await;
+        let bench = fetch_bench_equity(store, benchmark.as_deref(), &dates, capital, period).await;
         let bench_stats = bench.map(|(n, c, be)| {
-            engine::compute_benchmark(n, c, &result.equity, &be, period.bars_per_year())
+            engine::compute_benchmark(n, c, &result.equity, &be, period.bars_per_year(market))
         });
         print_portfolio_report(&strat_name, &result, bench_stats.as_ref(), ccy);
     } else {
         let (period_start, period_end) = period_of(&data);
         let mut rows: Vec<(HashMap<String, f64>, Metrics)> = Vec::new();
         for combo in combos {
-            let ctx = PortfolioCtx::new(data.clone(), capital, combo.clone(), fee.clone(), period);
+            let ctx = PortfolioCtx::new(data.clone(), capital, combo.clone(), market, period);
             let result = run_portfolio_ctx(&ctx, &strategy)?;
             rows.push((combo, result.metrics));
         }
         print_scan_report(
             &strat_name,
-            &format!("组合 {} 只", data.len()),
+            &format!("组合 {} 只 ({})", data.len(), market.currency()),
             &period_start,
             &period_end,
             grid,
@@ -300,11 +305,10 @@ async fn fetch_bench_equity(
     alias_opt: Option<&str>,
     dates: &[String],
     initial: f64,
-    start: Option<&str>,
-    end: Option<&str>,
+    period: crate::data::Period,
 ) -> Option<(String, String, Vec<f64>)> {
     let alias = alias_opt?;
-    match benchmark::fetch(store, alias, start, end).await {
+    match benchmark::fetch(store, alias, period, dates).await {
         Some((code, name, ks)) => match align_benchmark(dates, &ks, initial) {
             Some(be) => Some((name, code, be)),
             None => {
@@ -408,8 +412,23 @@ fn opt_key(m: &Metrics, key: &str) -> f64 {
 
 const INNER: usize = 48;
 
-fn print_line(content: &str) {
-    println!("│ {}│", pad_end(content, INNER - 1));
+fn print_line(mut content: &str) {
+    // 美股英文全名和带时刻的交易明细可能超过报告宽度。
+    let width = INNER - 1;
+    loop {
+        let mut used = 0;
+        let end = content.char_indices().find(|(_, ch)| {
+            used += char_width(*ch);
+            used > width
+        });
+        let Some((end, _)) = end else {
+            println!("│ {}│", pad_end(content, width));
+            break;
+        };
+        let split = content[..end].rfind(' ').filter(|&i| i > 0).unwrap_or(end);
+        println!("│ {}│", pad_end(&content[..split], width));
+        content = content[split..].trim_start();
+    }
 }
 
 fn row(label: &str, value: String) {
@@ -535,14 +554,15 @@ fn print_portfolio_report(
     }
     for h in &result.holdings {
         print_line(&format!(
-            "{} {}  {}股 @{ccy}{:.2}  现{ccy}{:.2} 市值{ccy}{:.0}  {:+.2}%",
+            "{} {}  {}股  {:+.2}%",
             h.code,
             h.name,
             h.shares,
-            h.avg_cost,
-            h.last_price,
-            h.value,
             h.pnl_pct * 100.0
+        ));
+        print_line(&format!(
+            "成本{ccy}{:.2}  现{ccy}{:.2}  市值{ccy}{:.2}",
+            h.avg_cost, h.last_price, h.value,
         ));
     }
     hr();
@@ -648,6 +668,19 @@ fn fmt_combo(grid: &[(String, Vec<f64>)], combo: &HashMap<String, f64>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portfolios_dedup_aliases_and_isolate_currency() {
+        let parse = |a: &str, b: &str| portfolio_codes(&[a.to_string(), b.to_string()]);
+        assert_eq!(
+            parse("aapl", "AAPL.US").unwrap(),
+            (vec!["AAPL".to_string()], Market::US)
+        );
+        assert!(parse("sh600519", "000858").is_ok());
+        assert!(parse("MSFT", "000858").is_err());
+        assert!(parse("MSFT", "00700").is_err());
+        assert!(parse("600519", "hk700").is_err());
+    }
 
     #[test]
     fn param_grid_cartesian_count() {

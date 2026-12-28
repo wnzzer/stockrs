@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::rules::{floor_to_lot, FeeModel};
-use crate::data::{fundamental, Fundamental, KLine, Period};
+use super::rules::FeeModel;
+use crate::data::{fundamental, Fundamental, KLine, Market, Period};
 use crate::indicator;
 
 /// 一笔成交记录（回测内部）。
@@ -34,10 +34,10 @@ pub struct Inner {
     pub trades: Vec<TradeRec>,
     pub equity: Vec<f64>,
     pub fee: FeeModel,
-    /// 每手股数(A股 100,港股逐股不同)。
+    /// 每手股数（A 股 100、港股逐股不同、美股 1）。
     pub lot: i64,
     /// K线周期,决定年化因子(bars_per_year)。
-    pub period: Period,
+    pub bars_per_year: f64,
     /// 参数扫描注入的键值（供 ctx.param 读取）；普通回测为空。
     pub params: HashMap<String, f64>,
     /// 基本面按 bar 对齐后的序列(与 klines 等长,无数据处 NaN)。
@@ -61,10 +61,10 @@ impl Ctx {
         capital: f64,
         funda: &[Fundamental],
         lot: i64,
-        fee: FeeModel,
+        market: Market,
         period: Period,
     ) -> Ctx {
-        Ctx::new_with_params(klines, capital, HashMap::new(), funda, lot, fee, period)
+        Ctx::new_with_params(klines, capital, HashMap::new(), funda, lot, market, period)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -74,7 +74,7 @@ impl Ctx {
         params: HashMap<String, f64>,
         funda: &[Fundamental],
         lot: i64,
-        fee: FeeModel,
+        market: Market,
         period: Period,
     ) -> Ctx {
         let closes = klines.iter().map(|k| k.close).collect();
@@ -96,9 +96,9 @@ impl Ctx {
             pending: None,
             trades: Vec::new(),
             equity: Vec::new(),
-            fee,
+            fee: FeeModel::for_market(market),
             lot,
-            period,
+            bars_per_year: period.bars_per_year(market),
             params,
             pe: a.pe,
             pb: a.pb,
@@ -320,11 +320,7 @@ impl Ctx {
     pub fn max_shares(&mut self) -> i64 {
         self.with(|s| {
             let price = s.klines[s.i].close;
-            if price <= 0.0 {
-                return 0;
-            }
-            let affordable = s.cash / (price * (1.0 + s.fee.buy_rate_approx()));
-            floor_to_lot(affordable as i64, s.lot)
+            s.fee.buy_shares(s.cash, price, s.lot, i64::MAX)
         })
     }
 
@@ -434,7 +430,6 @@ fn arr3(a: f64, b: f64, c: f64) -> rhai::Array {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::rules::FeeModel;
 
     fn kv(date: &str, close: f64, volume: f64) -> KLine {
         KLine {
@@ -457,7 +452,7 @@ mod tests {
             kv("d3", 12.0, 30.0),
             kv("d4", 13.0, 40.0),
         ];
-        let ctx = Ctx::new(ks, 100_000.0, &[], 100, FeeModel::a_share(), Period::Day);
+        let ctx = Ctx::new(ks, 100_000.0, &[], 100, Market::SH, Period::Day);
         ctx.0.lock().unwrap().i = i;
         ctx
     }

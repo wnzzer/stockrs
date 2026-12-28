@@ -15,8 +15,7 @@
 //!    经环境变量 `XUEQIU_TOKEN` 提供;缺失时返回 Err,由 `fetch_klines` 的
 //!    故障切换转下一个源。实时行情(quotec)不需要 token。
 //!
-//! 能力边界:实时行情覆盖沪深 + 港股(项目 `Market` 目前只有这三个;美股要等
-//! `Market` 支持后再接)。quotec 不返回股票名称与 PE/PB —— 名称留空由
+//! 实时行情覆盖沪深、港股及美股。quotec 不返回股票名称与 PE/PB，名称留空由
 //! `cli::data::resolve_name` 兜底,PE/PB 留 None 与新浪同策(CLI 回退本地基本面并打 *)。
 //! 限流:quotec 天生批量(N 只 1 个请求),批量更新的节流在 `cli::data` 那层已有。
 
@@ -28,8 +27,8 @@ use async_trait::async_trait;
 use flate2::read::GzDecoder;
 use serde_json::Value;
 
-use super::models::{KLine, Market, Period, Quote};
 use super::source::{http_client, KlineSource, QuoteSource};
+use super::{KLine, Market, Period, Quote};
 use crate::utils::date;
 
 const QUOTEC_URL: &str = "https://stock.xueqiu.com/v5/stock/realtime/quotec.json";
@@ -48,17 +47,27 @@ fn symbol(code: &str, market: Market) -> String {
     match market {
         Market::SH => format!("SH{}", code),
         Market::SZ => format!("SZ{}", code),
-        Market::HK => code.to_string(),
+        Market::HK | Market::US => code.to_string(),
     }
 }
 
-/// 雪球 symbol → 项目代码。`fetch_quotes` 是按请求代码索引结果的,
-/// 这里还原不干净会让整个源被当成"没有这只票"而静默跳过。
-fn code_from_symbol(symbol: &str) -> &str {
-    symbol
-        .strip_prefix("SH")
-        .or_else(|| symbol.strip_prefix("SZ"))
-        .unwrap_or(symbol)
+/// 只移除沪深六位数字前缀，SHOP、SH 等美股代码原样保留。
+fn parse_symbol(symbol: &str) -> Option<(&str, Market)> {
+    if symbol.len() == 8 && symbol.get(2..)?.bytes().all(|b| b.is_ascii_digit()) {
+        match &symbol[..2] {
+            "SH" => return Some((&symbol[2..], Market::SH)),
+            "SZ" => return Some((&symbol[2..], Market::SZ)),
+            _ => {}
+        }
+    }
+    if matches!(symbol, ".INX" | ".DJI" | ".IXIC" | ".NDX") {
+        return Some((symbol, Market::US));
+    }
+    if symbol == "HSI" {
+        return Some((symbol, Market::HK));
+    }
+    let (code, market) = super::normalize_code(symbol)?;
+    (code == symbol).then_some((symbol, market))
 }
 
 fn token() -> Option<String> {
@@ -134,14 +143,26 @@ async fn get_json(url: &str, query: &[(&str, &str)], token: Option<&str>) -> Res
     Ok(json)
 }
 
+fn volume_units(shares: f64, market: Market) -> f64 {
+    match market {
+        Market::SH | Market::SZ => shares / 100.0,
+        Market::HK | Market::US => shares,
+    }
+}
+
 /// 解析一条 quotec 记录。停牌/退市时 current 可能为 null,这类整条丢弃
 /// (返回 None),让故障切换去下一个源补,而不是塞一个 0 价进组合。
 fn parse_quote(d: &Value) -> Option<Quote> {
     let num = |k: &str| d.get(k).and_then(Value::as_f64);
     let symbol = d.get("symbol").and_then(Value::as_str)?;
-    let price = num("current")?;
+    let (code, market) = parse_symbol(symbol)?;
+    let price = num("current").filter(|p| *p > 0.0)?;
     Some(Quote {
-        code: code_from_symbol(symbol).to_string(),
+        market,
+        as_of: d["timestamp"]
+            .as_i64()
+            .and_then(|ms| date::quote_timestamp(ms / 1000, market.currency())),
+        code: code.to_string(),
         // quotec 不返回名称;留空,由调用方(cli::data::resolve_name)兜底。
         name: String::new(),
         price,
@@ -152,7 +173,7 @@ fn parse_quote(d: &Value) -> Option<Quote> {
         high: num("high").unwrap_or(0.0),
         low: num("low").unwrap_or(0.0),
         prev_close: num("last_close").unwrap_or(0.0),
-        volume: num("volume").unwrap_or(0.0) / 100.0, // 股 → 手(与新浪同口径)
+        volume: volume_units(num("volume").unwrap_or(0.0), market),
         amount: num("amount").unwrap_or(0.0),
         turnover: num("turnover_rate"),
         // quotec 不含 PE/PB(详情接口 quote.json 需 token)。同新浪留 None,
@@ -176,7 +197,7 @@ impl QuoteSource for Xueqiu {
             .ok_or_else(|| anyhow!("雪球行情返回空,代码 {} 可能不存在", code))
     }
 
-    /// quotec 批量行情:symbol 逗号分隔,一次拿多只(A股 + 港股)。无需 token。
+    /// quotec 批量行情:symbol 逗号分隔,一次拿多只(A股 + 港股 + 美股)。无需 token。
     async fn quotes(&self, reqs: &[(String, Market)]) -> Result<Vec<Quote>> {
         if reqs.is_empty() {
             return Ok(Vec::new());
@@ -206,7 +227,7 @@ fn column_index(columns: &[&str], name: &str) -> Option<usize> {
     columns.iter().position(|c| *c == name)
 }
 
-fn parse_klines(code: &str, period: Period, data: &Value) -> Vec<KLine> {
+fn parse_klines(code: &str, market: Market, period: Period, data: &Value) -> Vec<KLine> {
     let columns: Vec<&str> = data
         .get("column")
         .and_then(Value::as_array)
@@ -246,7 +267,7 @@ fn parse_klines(code: &str, period: Period, data: &Value) -> Vec<KLine> {
             high: cell(i_high).unwrap_or(close),
             low: cell(i_low).unwrap_or(close),
             close,
-            volume: cell(i_vol).unwrap_or(0.0) / 100.0, // 股 → 手
+            volume: volume_units(cell(i_vol).unwrap_or(0.0), market),
             amount: cell(i_amt).unwrap_or(0.0),
             turnover: cell(i_turn),
         });
@@ -269,6 +290,9 @@ impl KlineSource for Xueqiu {
         beg: &str,
         end: &str,
     ) -> Result<(String, Vec<KLine>)> {
+        if market == Market::US {
+            bail!("雪球K线仅用于沪深和港股");
+        }
         let token = token().ok_or_else(|| {
             anyhow!(
                 "雪球K线需要登录 cookie:请将浏览器 cookie 中 xq_a_token 的值设入环境变量 {}",
@@ -302,7 +326,7 @@ impl KlineSource for Xueqiu {
             .filter(|d| !d.is_null())
             .ok_or_else(|| anyhow!("雪球K线返回空数据,代码 {} 可能不存在", code))?;
         // 雪球 kline 只回 symbol,没有中文名;留空由 cli::data 回退 resolve_name。
-        Ok((String::new(), parse_klines(code, period, data)))
+        Ok((String::new(), parse_klines(code, market, period, data)))
     }
 }
 
@@ -332,9 +356,12 @@ mod tests {
             ("600519", Market::SH),
             ("000858", Market::SZ),
             ("00700", Market::HK),
+            ("SHOP", Market::US),
+            ("BRK.B", Market::US),
+            ("SH", Market::US),
         ] {
             // 往返必须一致,否则 fetch_quotes 索引不到结果会静默跳过本源。
-            assert_eq!(code_from_symbol(&symbol(code, market)), code);
+            assert_eq!(parse_symbol(&symbol(code, market)), Some((code, market)));
         }
     }
 
@@ -365,6 +392,16 @@ mod tests {
         // 跌幅为负时符号要保住
         let tx = qs.iter().find(|q| q.code == "00700").unwrap();
         assert!(tx.change < 0.0 && tx.change_pct < 0.0);
+    }
+
+    #[test]
+    fn us_volume_is_in_shares() {
+        let q = parse_quote(&serde_json::json!({"symbol":"SHOP", "current":30, "volume":1234}))
+            .unwrap();
+        assert_eq!(
+            (q.code.as_str(), q.market, q.volume),
+            ("SHOP", Market::US, 1234.0)
+        );
     }
 
     #[test]
@@ -418,7 +455,7 @@ mod tests {
                 "item":[[3460448,1735660800000,1400.5,1390.0,1410.0,1385.0,4.8E9,0.28]]}"#,
         )
         .unwrap();
-        let ks = parse_klines("600519", Period::Day, &data);
+        let ks = parse_klines("600519", Market::SH, Period::Day, &data);
         assert_eq!(ks.len(), 1);
         let k = &ks[0];
         assert_eq!(k.code, "600519");
@@ -433,7 +470,7 @@ mod tests {
         assert!(!k.date.contains(':'));
 
         // 分钟线同一条数据要带时刻
-        let ks_min = parse_klines("600519", Period::Min5, &data);
+        let ks_min = parse_klines("600519", Market::SH, Period::Min5, &data);
         assert!(ks_min[0].date.contains(':'));
     }
 
@@ -444,7 +481,7 @@ mod tests {
                 "item":[[1735660800000,null],[1735747200000,10.0],"garbage"]}"#,
         )
         .unwrap();
-        let ks = parse_klines("600519", Period::Day, &data);
+        let ks = parse_klines("600519", Market::SH, Period::Day, &data);
         assert_eq!(ks.len(), 1);
         assert_eq!(ks[0].close, 10.0);
     }

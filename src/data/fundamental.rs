@@ -1,14 +1,14 @@
-//! 东财 datacenter 历史估值(日度 PE/PB/PS/总市值)。
+//! 按市场获取历史估值并对齐到回测日期。沪深使用东财 datacenter，港美股使用百度股市通。
 //!
 //! 接口 RPT_VALUEANALYSIS_DET 返回真实浮点(不缩放),PE 可为负(亏损),
 //! Content-Type 是 text/plain 故用 .text() 解析;result 为 null 表无数据/出错,
-//! 按空处理由调用方降级。SECUCODE 格式是 "600519.SH"(见 models::secu_code)。
+//! 按空处理由调用方降级。SECUCODE 格式是 "600519.SH"。
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::models::{secu_code, Fundamental, Market};
 use super::source::http_client;
+use super::{Fundamental, Market};
 
 const URL: &str = "https://datacenter-web.eastmoney.com/api/data/v1/get";
 // 单只完整历史约 2000-2100 行,一页足够;仍读 pages 兜底分页。
@@ -16,12 +16,11 @@ const PAGE_SIZE: usize = 5000;
 
 /// 拉取某股历史估值。since 为 "YYYY-MM-DD" 时只取该日(含)之后,用于增量。
 pub async fn fetch(code: &str, market: Market, since: Option<&str>) -> Result<Vec<Fundamental>> {
-    // 港股不在东财 A股估值表里,改走百度股市通(固定返回近三年日频,since 不适用;
-    // upsert 幂等,重复覆盖近三年无副作用)。下游对齐/回测逻辑与 A股完全一致。
-    if market == Market::HK {
-        return super::hk::fetch_valuation(code).await;
+    match market {
+        Market::HK | Market::US => return super::baidu::fetch_valuation(code, market, since).await,
+        Market::SH | Market::SZ => {}
     }
-    let secu = secu_code(code, market);
+    let secu = format!("{code}.{}", market.as_str());
     // 日期值必须单引号包裹;多个括号子句是 AND。reqwest .query() 会正确百分号编码。
     let mut filter = format!("(SECUCODE=\"{}\")", secu);
     if let Some(s) = since {
@@ -113,7 +112,9 @@ pub fn align(dates: &[String], funda: &[Fundamental]) -> Aligned {
     let mut j = 0usize;
     let mut cur: Option<&Fundamental> = None;
     for (i, d) in dates.iter().enumerate() {
-        while j < funda.len() && funda[j].date.as_str() <= d.as_str() {
+        // 分钟线不能提前读取当天的收盘估值。日线仍在收盘后使用当日值。
+        let day = d.split_once(' ').map_or(d.as_str(), |(day, _)| day);
+        while j < funda.len() && (funda[j].date.as_str() < day || funda[j].date == *d) {
             cur = Some(&funda[j]);
             j += 1;
         }
@@ -140,6 +141,19 @@ mod tests {
             ps_ttm: ps,
             total_mv: Some(100.0),
         }
+    }
+
+    #[test]
+    fn intraday_valuation_uses_prior_close() {
+        let a = align(
+            &["2026-06-01 09:30".into(), "2026-06-02 15:55".into()],
+            &[
+                f("2026-06-01", Some(11.0), None),
+                f("2026-06-02", Some(12.0), None),
+            ],
+        );
+        assert!(a.pe[0].is_nan());
+        assert_eq!(a.pe[1], 11.0);
     }
 
     #[test]

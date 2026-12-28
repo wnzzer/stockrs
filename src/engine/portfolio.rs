@@ -22,7 +22,7 @@ use rhai::{Array, Dynamic};
 use super::context::TradeRec;
 use super::metrics::{self, Metrics};
 use super::rules::{floor_to_lot, FeeModel};
-use crate::data::{fundamental, Fundamental, KLine, Period};
+use crate::data::{fundamental, Fundamental, KLine, Market, Period};
 use crate::indicator;
 
 /// 一只股票的行情输入。
@@ -32,7 +32,7 @@ pub struct StockData {
     pub name: String,
     pub klines: Vec<KLine>,
     pub funda: Vec<Fundamental>,
-    /// 每手股数(A股 100,港股逐股不同)。
+    /// 每手股数（A 股 100、港股逐股不同、美股 1）。
     pub lot: i64,
 }
 
@@ -115,7 +115,7 @@ pub struct PfInner {
     fee: FeeModel,
     params: HashMap<String, f64>,
     /// K线周期,决定年化因子。
-    period: Period,
+    bars_per_year: f64,
     /// 策略自定义状态(跨 bar 持久),供 ctx.set/get/has 读写。
     state: HashMap<String, f64>,
 }
@@ -420,11 +420,8 @@ impl PfInner {
             None => return 0,
         };
         let price = self.series[si].closes[li];
-        if price <= 0.0 {
-            return 0;
-        }
-        let affordable = self.cash / (price * (1.0 + self.fee.buy_rate_approx()));
-        floor_to_lot(affordable as i64, self.series[si].lot)
+        self.fee
+            .buy_shares(self.cash, price, self.series[si].lot, i64::MAX)
     }
 
     fn queue(&mut self, code: &str, buy: bool, shares: i64) {
@@ -488,9 +485,9 @@ impl PfInner {
         let code = self.series[si].code.clone();
 
         if order.buy {
-            let unit_cost = price * (1.0 + self.fee.buy_rate_approx());
-            let affordable = floor_to_lot((self.cash / unit_cost) as i64, self.series[si].lot);
-            let shares = order.shares.min(affordable);
+            let shares = self
+                .fee
+                .buy_shares(self.cash, price, self.series[si].lot, order.shares);
             if shares <= 0 {
                 return;
             }
@@ -522,7 +519,7 @@ impl PfInner {
                 return;
             }
             let proceeds = shares as f64 * price;
-            let fee = self.fee.sell_cost(proceeds);
+            let fee = self.fee.sell_cost(proceeds, shares);
             let avg_cost = self.positions.get(&si).map(|p| p.avg_cost).unwrap_or(0.0);
             let pnl_pct = if avg_cost > 0.0 {
                 Some((price - avg_cost) / avg_cost)
@@ -553,7 +550,7 @@ impl PortfolioCtx {
         stocks: Vec<StockData>,
         capital: f64,
         params: HashMap<String, f64>,
-        fee: FeeModel,
+        market: Market,
         period: Period,
     ) -> PortfolioCtx {
         let mut set: BTreeSet<String> = BTreeSet::new();
@@ -617,9 +614,9 @@ impl PortfolioCtx {
             pending: Vec::new(),
             trades: Vec::new(),
             equity: Vec::new(),
-            fee,
+            fee: FeeModel::for_market(market),
             params,
-            period,
+            bars_per_year: period.bars_per_year(market),
             state: HashMap::new(),
         })))
     }
@@ -820,7 +817,7 @@ where
             pnl_pct: t.pnl_pct,
         })
         .collect();
-    let metrics = metrics::compute(initial, &s.equity, &trs, s.period.bars_per_year());
+    let metrics = metrics::compute(initial, &s.equity, &trs, s.bars_per_year);
 
     let mut holdings: Vec<Holding> = s
         .positions
@@ -896,7 +893,7 @@ mod tests {
             vec![a, b],
             100_000.0,
             HashMap::new(),
-            FeeModel::a_share(),
+            Market::SH,
             Period::Day,
         );
         let c = ctx.clone();
@@ -933,7 +930,7 @@ mod tests {
             vec![a, b, c],
             100_000.0,
             HashMap::new(),
-            FeeModel::a_share(),
+            Market::SH,
             Period::Day,
         );
         let handle = ctx.clone();
@@ -959,13 +956,7 @@ mod tests {
             "A",
             &[("d1", 10.0, 10.0), ("d2", 10.0, 10.0), ("d3", 10.0, 10.0)],
         );
-        let ctx = PortfolioCtx::new(
-            vec![a],
-            100_000.0,
-            HashMap::new(),
-            FeeModel::a_share(),
-            Period::Day,
-        );
+        let ctx = PortfolioCtx::new(vec![a], 100_000.0, HashMap::new(), Market::SH, Period::Day);
         let c = ctx.clone();
         let mut bar = 0;
         let res = run(&ctx, move || {
@@ -983,6 +974,21 @@ mod tests {
     }
 
     #[test]
+    fn us_target_weight_buys_whole_shares() {
+        let mut a = stock("AAPL", &[("d1", 100.0, 100.0), ("d2", 100.0, 100.0)]);
+        a.lot = Market::US.default_lot();
+        let ctx = PortfolioCtx::new(vec![a], 350.0, HashMap::new(), Market::US, Period::Day);
+        let mut c = ctx.clone();
+        let res = run(&ctx, move || {
+            c.order_target_pct_f("AAPL".into(), 1.0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(res.holdings[0].shares, 3);
+        assert_eq!(res.metrics.final_value, 350.0);
+    }
+
+    #[test]
     fn hk_lot_size_rounds_to_board_lot() {
         // 港股每手 500:目标 0.53*100000/10=5300 股,按 500 整手向下取整 -> 5000。
         // 若仍写死每手 100,会得到 5300,故此测试能证明 lot 已下沉生效。
@@ -991,13 +997,7 @@ mod tests {
             &[("d1", 10.0, 10.0), ("d2", 10.0, 10.0), ("d3", 10.0, 10.0)],
         );
         a.lot = 500;
-        let ctx = PortfolioCtx::new(
-            vec![a],
-            100_000.0,
-            HashMap::new(),
-            FeeModel::hk(),
-            Period::Day,
-        );
+        let ctx = PortfolioCtx::new(vec![a], 100_000.0, HashMap::new(), Market::HK, Period::Day);
         let c = ctx.clone();
         let mut bar = 0;
         let res = run(&ctx, move || {

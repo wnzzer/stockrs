@@ -2,49 +2,105 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::models::{KLine, Market, Period, Quote};
 use super::source::{http_client, KlineSource, QuoteSource};
+use super::{KLine, Market, Period, Quote};
 
 pub struct Sina;
 
-fn prefix(m: Market) -> &'static str {
-    match m {
-        Market::SH => "sh",
-        Market::SZ => "sz",
-        // 港股实际由东财/腾讯覆盖,新浪仅兜底(rt_hk 实时;新浪港股日K不支持)
-        Market::HK => "rt_hk",
+use crate::utils::date::{dash_date, quote_time};
+
+fn symbol(code: &str, market: Market) -> String {
+    match market {
+        Market::SH => format!("sh{code}"),
+        Market::SZ => format!("sz{code}"),
+        Market::HK => format!("rt_hk{code}"),
+        Market::US => format!("gb_{}", code.to_ascii_lowercase().replace('.', "$")),
     }
 }
 
-/// 解析单行 `var hq_str_XXX="..."` 的引号内内容为 Quote。
-/// 0 名称,1 今开,2 昨收,3 现价,4 最高,5 最低,8 成交量(股),9 成交额(元)
-fn parse_line(code: &str, inner: &str) -> Option<Quote> {
-    let f: Vec<&str> = inner.split(',').collect();
-    if f.len() < 10 || f[3].is_empty() {
-        return None;
-    }
-    let g = |i: usize| f.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-    let price = g(3);
-    let prev_close = g(2);
+/// [24] 是盘前盘后时刻，[25] 才是常规报价，例如 "Dec 24 01:00PM EST"。
+fn us_time(year: &str, value: &str) -> Option<String> {
+    let mut parts = value.split_ascii_whitespace();
+    let mon = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|&s| s == mon)?
+        + 1;
+    let day = parts.next()?.parse::<u32>().ok()?;
+    let t = parts.next()?;
+    let (h, m) = t.get(..5)?.split_once(':')?;
+    let hour = match (h.parse::<u32>().ok()?, t.get(5..)?) {
+        (h @ 1..=12, "AM") => h % 12,
+        (h @ 1..=12, "PM") => h % 12 + 12,
+        _ => return None,
+    };
+    quote_time(
+        &format!("{year}-{month:02}-{day:02}"),
+        &format!("{hour:02}:{m}"),
+    )
+}
+
+fn parse_line(sym: &str, inner: &str) -> Option<Quote> {
+    let (market, code) = if let Some(us) = sym.strip_prefix("gb_") {
+        (Market::US, us.to_ascii_uppercase().replace('$', "."))
+    } else if let Some(hk) = sym.strip_prefix("rt_hk") {
+        (Market::HK, hk.to_string())
+    } else {
+        let market = match sym.get(..2)? {
+            "sh" => Market::SH,
+            "sz" => Market::SZ,
+            _ => return None,
+        };
+        (market, sym[2..].to_string())
+    };
+    let f: Vec<_> = inner.split(',').collect();
+    let num = |i: usize| f.get(i)?.parse::<f64>().ok().filter(|v| v.is_finite());
+    let g = |i| num(i).unwrap_or(0.0);
+    // 美股常规报价 [1]，盘前盘后报价 [21] 不参与计算。
+    let [name, last, prev, open, high, low, vol, amount] = match market {
+        Market::US => [0, 1, 26, 5, 6, 7, 10, 30],
+        Market::HK => [1, 6, 3, 2, 4, 5, 12, 11],
+        Market::SH | Market::SZ => [0, 3, 2, 1, 4, 5, 8, 9],
+    };
+    let price = num(last).filter(|v| *v > 0.0)?;
+    let prev_close = num(prev)?;
     let change = price - prev_close;
+    let as_of = match market {
+        Market::US => f.get(29).zip(f.get(25)).and_then(|(y, t)| us_time(y, t)),
+        Market::HK => f.get(17).zip(f.get(18)).and_then(|(d, t)| quote_time(d, t)),
+        Market::SH | Market::SZ => f.get(30).zip(f.get(31)).and_then(|(d, t)| quote_time(d, t)),
+    };
+    let pe = match market {
+        // 类别股在此字段可能给出另一类别的每股收益，不能用作该股的 PE。
+        Market::US if !code.contains('.') => num(14),
+        Market::HK => num(13),
+        _ => None,
+    };
     Some(Quote {
-        code: code.to_string(),
-        name: f[0].to_string(),
+        market,
+        as_of,
+        code,
+        name: f.get(name)?.to_string(),
         price,
         prev_close,
-        open: g(1),
-        high: g(4),
-        low: g(5),
+        open: g(open),
+        high: g(high),
+        low: g(low),
         change,
-        change_pct: if prev_close != 0.0 {
+        change_pct: if prev_close > 0.0 {
             change / prev_close
         } else {
             0.0
         },
-        volume: g(8) / 100.0, // 股 -> 手
-        amount: g(9),
+        volume: match market {
+            Market::SH | Market::SZ => g(vol) / 100.0,
+            Market::HK | Market::US => g(vol),
+        },
+        amount: g(amount),
         turnover: None,
-        pe: None,
+        pe: pe.filter(|v| *v != 0.0),
         pb: None,
     })
 }
@@ -68,7 +124,7 @@ impl QuoteSource for Sina {
         }
         let list = reqs
             .iter()
-            .map(|(c, m)| format!("{}{}", prefix(*m), c))
+            .map(|(c, m)| symbol(c, *m))
             .collect::<Vec<_>>()
             .join(",");
         let bytes = http_client()?
@@ -90,14 +146,13 @@ impl QuoteSource for Sina {
             else {
                 continue;
             };
-            let code = sym.get(2..).unwrap_or(sym); // 去掉 sh/sz 前缀
             let Some(inner) = line
                 .split_once('"')
                 .and_then(|(_, r)| r.rsplit_once('"').map(|(l, _)| l))
             else {
                 continue;
             };
-            if let Some(q) = parse_line(code, inner) {
+            if let Some(q) = parse_line(sym, inner) {
                 out.push(q);
             }
         }
@@ -121,7 +176,11 @@ impl KlineSource for Sina {
         beg: &str,
         end: &str,
     ) -> Result<(String, Vec<KLine>)> {
-        let sym = format!("{}{}", prefix(market), code);
+        anyhow::ensure!(
+            matches!(market, Market::SH | Market::SZ),
+            "新浪K线仅支持沪深"
+        );
+        let sym = symbol(code, market);
         let url =
             "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData";
         let resp = http_client()?
@@ -181,10 +240,30 @@ impl KlineSource for Sina {
     }
 }
 
-/// "YYYYMMDD" -> "YYYY-MM-DD"，"0" -> ""。
-fn dash_date(s: &str) -> String {
-    if s == "0" || s.len() != 8 {
-        return String::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regular_us_and_hk_fields() {
+        let s = symbol("BRK.B", Market::US);
+        assert_eq!(s, "gb_brk$b");
+        let q = parse_line(&s, "伯克希尔B,587.84,0.41,t,2.42,586.8,588.5,585.76,596,464,1234,0,0,0,16.2,0,0,0,0,0,0,589.49,0,0,t,Dec 24 01:00PM EST,585.42,0,1,2026,735").unwrap();
+        assert_eq!(
+            (q.code.as_str(), q.price, q.prev_close, q.volume, q.amount),
+            ("BRK.B", 587.84, 585.42, 1234.0, 735.0)
+        );
+        assert_eq!(q.pe, None);
+        assert_eq!(q.as_of.as_deref(), Some("2026-12-24 13:00"));
+        assert_eq!(
+            us_time("2026", "Mar 2 12:42PM EST").as_deref(),
+            Some("2026-03-02 12:42")
+        );
+        let hk = parse_line("rt_hk00700", "TENCENT,腾讯控股,358,359,359,349.6,350.6,-8.4,-2.34,350.6,350.8,4869269760,13790581,12.75").unwrap();
+        assert_eq!(
+            (hk.code.as_str(), hk.price, hk.prev_close, hk.high, hk.low),
+            ("00700", 350.6, 359.0, 359.0, 349.6)
+        );
+        assert!(parse_line("gb_aapl", "").is_none());
     }
-    format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8])
 }

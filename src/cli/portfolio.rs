@@ -4,8 +4,9 @@ use clap::{Subcommand, ValueEnum};
 use comfy_table::Table;
 use std::collections::HashMap;
 
-use crate::data::models::normalize_code;
+use super::stock_input;
 use crate::data::{benchmark, source, Market, Period, Position, Quote, Store};
+use crate::data::{normalize_code, store::ClosedPosition, Currency};
 use crate::engine::position_stats;
 use crate::utils::format::{money, sparkline};
 
@@ -66,12 +67,17 @@ pub enum PortfolioCmd {
         /// 分析全部持仓(等价于省略代码)
         #[arg(long)]
         all: bool,
-        /// 覆盖默认基准(hs300/zz500/kc50/cyb/sh/sz...);缺省按标的市场自动选
+        /// 覆盖默认基准（沪深按板块选，港股 hsi，美股 sp500）
         #[arg(long)]
         benchmark: Option<String>,
     },
     /// 设置/查看现金余额(手动维护,计入仪表盘总资产)
-    Cash { amount: Option<f64> },
+    Cash {
+        amount: Option<f64>,
+        /// 按币种独立维护余额（CNY/HKD/USD）
+        #[arg(long, default_value = "CNY")]
+        currency: Currency,
+    },
 }
 
 pub async fn run(cmd: PortfolioCmd) -> Result<()> {
@@ -84,9 +90,11 @@ pub async fn run(cmd: PortfolioCmd) -> Result<()> {
             date,
             note,
         } => {
-            let date = date.unwrap_or_else(today);
+            let (code, market) = stock_input(&code)?;
+            let sym = market.currency().symbol();
+            let date = date.unwrap_or_else(|| today(market.currency()));
             store.add_position(&code, price, quantity, &date, note.as_deref())?;
-            println!("已添加持仓 {} {}股 @ {}", code, quantity, price);
+            println!("已添加持仓 {} {}股 @ {sym}{}", code, quantity, price);
             Ok(())
         }
         PortfolioCmd::Sell {
@@ -96,7 +104,9 @@ pub async fn run(cmd: PortfolioCmd) -> Result<()> {
             date,
             note,
         } => {
-            let date = date.unwrap_or_else(today);
+            let (code, market) = stock_input(&code)?;
+            let sym = market.currency().symbol();
+            let date = date.unwrap_or_else(|| today(market.currency()));
             let o = store.sell_position(&code, price, quantity, &date, note.as_deref())?;
             let pct = if o.avg_cost != 0.0 {
                 (price - o.avg_cost) / o.avg_cost * 100.0
@@ -104,7 +114,7 @@ pub async fn run(cmd: PortfolioCmd) -> Result<()> {
                 0.0
             };
             println!(
-                "已卖出 {} {}股 @ {:.3}  成本 ¥{:.3}  已实现盈亏 ¥{} ({:+.2}%)",
+                "已卖出 {} {}股 @ {sym}{:.3}  成本 {sym}{:.3}  已实现盈亏 {sym}{} ({:+.2}%)",
                 code,
                 o.sold_qty,
                 price,
@@ -120,6 +130,7 @@ pub async fn run(cmd: PortfolioCmd) -> Result<()> {
             Ok(())
         }
         PortfolioCmd::Remove { code } => {
+            let (code, _) = stock_input(&code)?;
             if store.remove_position(&code)? {
                 println!("已移除持仓 {}", code);
             } else {
@@ -134,18 +145,19 @@ pub async fn run(cmd: PortfolioCmd) -> Result<()> {
             all,
             benchmark,
         } => stats(&mut store, code, all, benchmark.as_deref()).await,
-        PortfolioCmd::Cash { amount } => {
+        PortfolioCmd::Cash { amount, currency } => {
+            let sym = currency.symbol();
             match amount {
                 Some(a) => {
                     if !a.is_finite() || a < 0.0 {
                         return Err(anyhow!("现金金额无效:{}", a));
                     }
-                    store.set_cash(a)?;
-                    println!("现金余额已设为 ¥{}", money(a));
+                    store.set_cash(currency, a)?;
+                    println!("现金余额已设为 {sym}{}", money(a));
                 }
-                None => match store.get_cash()? {
-                    Some(a) => println!("现金余额 ¥{}", money(a)),
-                    None => println!("未设置现金余额(portfolio cash <金额> 设置)"),
+                None => match store.get_cash(currency)? {
+                    Some(a) => println!("现金余额 {sym}{}", money(a)),
+                    None => println!("未设置 {currency} 现金余额（portfolio cash <金额> --currency {currency} 设置）"),
                 },
             }
             Ok(())
@@ -163,20 +175,22 @@ async fn quote_map(codes: &[String]) -> HashMap<String, Quote> {
             }
         }
     }
-    let by_norm: HashMap<String, Quote> = source::fetch_quotes(&reqs)
+    source::fetch_quotes(&reqs)
         .await
         .map(|(qs, _)| qs.into_iter().map(|(q, _)| (q.code.clone(), q)).collect())
-        .unwrap_or_default();
-    // 按调用方原始代码重新索引:HK 未补零代码(如 "700")才能命中规范化行情("00700")。
-    let mut out = HashMap::new();
-    for c in codes {
-        if let Some((norm, _)) = normalize_code(c) {
-            if let Some(q) = by_norm.get(&norm) {
-                out.insert(c.clone(), q.clone());
-            }
-        }
-    }
-    out
+        .unwrap_or_default()
+}
+
+fn currency_of(code: &str) -> Option<Currency> {
+    normalize_code(code).map(|(_, m)| m.currency())
+}
+
+fn realized_total(realized: &HashMap<String, f64>, currency: Currency) -> f64 {
+    realized
+        .iter()
+        .filter(|(code, _)| currency_of(code) == Some(currency))
+        .map(|(_, v)| v)
+        .sum()
 }
 
 /// 今日盈亏/今日%的基准价:当日建仓用买入价,历史持仓用昨收。
@@ -185,14 +199,6 @@ async fn quote_map(codes: &[String]) -> HashMap<String, Quote> {
 fn today_basis(new_lot: bool, buy_price: f64, prev_close: f64) -> Option<f64> {
     let basis = if new_lot { buy_price } else { prev_close };
     (basis > 0.0).then_some(basis)
-}
-
-fn print_realized(store: &Store, code: Option<&str>) -> Result<()> {
-    let realized = store.realized_pnl(code)?;
-    if realized != 0.0 {
-        println!("已实现盈亏 ¥{}", money(realized));
-    }
-    Ok(())
 }
 
 /// 仪表盘按代码聚合后的一行:多批建仓合并成一行(成本/市值求和),
@@ -226,35 +232,100 @@ fn mode_pnl(mode: CostMode, cost: f64, value: f64, realized: f64) -> (f64, Optio
 
 async fn dashboard(store: &Store, cost_mode: CostMode) -> Result<()> {
     let positions = store.list_positions()?;
-    if positions.is_empty() {
-        println!("当前无持仓");
-        if let Some(cash) = store.get_cash()? {
-            println!("现金 ¥{}  总资产 ¥{}", money(cash), money(cash));
-        }
-        // 无在场持仓不代表没赚过:已清仓品种的收益只能从账本找回。
-        print_closed(store, None)?;
-        return Ok(());
-    }
     let codes: Vec<String> = positions.iter().map(|p| p.code.clone()).collect();
     let quotes = quote_map(&codes).await;
+    let missing: std::collections::BTreeSet<_> = codes
+        .iter()
+        .filter(|c| !quotes.contains_key(*c))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "以下标的暂无行情，市值按买入成本估算，今日盈亏不计入这些持仓：{}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
     let realized_map = store.realized_by_code()?;
+    let closed = store.closed_positions()?;
+    if positions.is_empty() {
+        println!("当前无持仓");
+    }
+    for code in codes.iter().chain(realized_map.keys()) {
+        if currency_of(code).is_none() {
+            eprintln!("{code} 币种未知，未计入账户汇总");
+        }
+    }
 
+    for currency in Currency::ALL {
+        let held: Vec<_> = positions
+            .iter()
+            .filter(|p| currency_of(&p.code) == Some(currency))
+            .collect();
+        let sold: Vec<_> = closed
+            .iter()
+            .filter(|c| currency_of(&c.code) == Some(currency))
+            .collect();
+        let cash = store.get_cash(currency)?;
+        if held.is_empty() && sold.is_empty() && cash.is_none() {
+            continue;
+        }
+
+        println!("【{currency}】");
+        if held.is_empty() {
+            if let Some(cash) = cash {
+                let sym = currency.symbol();
+                println!("现金 {sym}{}  总资产 {sym}{}", money(cash), money(cash));
+            }
+        } else {
+            print_holdings(&held, &quotes, &realized_map, cash, currency, cost_mode);
+        }
+        print_closed(
+            &sold,
+            currency,
+            (!positions.is_empty()).then_some(MAX_CLOSED_ROWS),
+        );
+    }
+    Ok(())
+}
+
+fn print_holdings(
+    positions: &[&Position],
+    quotes: &HashMap<String, Quote>,
+    realized_map: &HashMap<String, f64>,
+    cash: Option<f64>,
+    currency: Currency,
+    cost_mode: CostMode,
+) {
+    let sym = currency.symbol();
     // 按代码聚合(保持首次出现顺序):同一代码多批建仓合并为一行,否则"已实现"
     // 这类按代码统计的列无法归属到某个批次。
-    let today_str = today();
+    // 美股未开盘时，最近交易日与机器日期可能不同。以同币种的最新报价日为准，
+    // 停牌等更早的报价只用于市值，不把另一交易日的涨跌累加进来。
+    let local_day = today(currency);
+    let day = positions
+        .iter()
+        .filter_map(|p| quotes.get(&p.code))
+        .filter_map(Quote::trading_day)
+        .max()
+        .unwrap_or(&local_day);
+    let label = if day == local_day { "今日" } else { "当日" };
+    if day != local_day || currency == Currency::Usd {
+        println!("按当地行情日 {day} 计算涨跌和盈亏，报价可能延迟");
+    }
     let mut order: Vec<String> = Vec::new();
     let mut rows: HashMap<String, DashRow> = HashMap::new();
-    for p in &positions {
+    for p in positions {
         let q = quotes.get(&p.code);
         let cur = q.map(|q| q.price).unwrap_or(p.price);
         let qf = p.quantity as f64;
         // 今日基准价:历史持仓用昨收。当日建仓的批次昨天并不在场,昨收→买入价这段
         // 涨跌用户没经历过,基准必须换成买入价,否则虚增当日盈亏(#2)。
-        // 误录成未来日期时同样按建仓当日处理(昨收基准对它更没有意义)。
-        let new_lot = p.date.as_str() >= today_str.as_str();
+        let new_lot = p.date == day;
+        let day_quote =
+            q.filter(|q| p.date.as_str() <= day && q.trading_day().is_none_or(|d| d == day));
         // 今日口径只累计有实时行情、且基准价有效的批次——否则既不计入今日盈亏,
         // 也不计入基准市值(分母),避免用买入价冒充昨收稀释今日%。
-        let basis = q.and_then(|q| today_basis(new_lot, p.price, q.prev_close));
+        let basis = day_quote.and_then(|q| today_basis(new_lot, p.price, q.prev_close));
         let row = rows.entry(p.code.clone()).or_insert_with(|| {
             order.push(p.code.clone());
             DashRow {
@@ -263,7 +334,7 @@ async fn dashboard(store: &Store, cost_mode: CostMode) -> Result<()> {
                 cost: 0.0,
                 value: 0.0,
                 cur,
-                change_pct: q.map(|q| q.change_pct),
+                change_pct: day_quote.map(|q| q.change_pct),
                 today_pnl: None,
                 today_basis_value: 0.0,
                 new_lot: false,
@@ -287,7 +358,9 @@ async fn dashboard(store: &Store, cost_mode: CostMode) -> Result<()> {
     let show_realized = !diluted && rows.iter().any(|r| r.realized != 0.0);
 
     let mut table = Table::new();
-    let mut header = vec!["代码", "数量", "现价", "今日%", "今日盈亏", "市值"];
+    let change_title = format!("{label}%");
+    let pnl_title = format!("{label}盈亏");
+    let mut header = vec!["代码", "数量", "现价", &change_title, &pnl_title, "市值"];
     header.extend(if diluted {
         ["总盈亏", "总%"]
     } else {
@@ -339,7 +412,7 @@ async fn dashboard(store: &Store, cost_mode: CostMode) -> Result<()> {
     }
     println!("{table}");
     if has_new_lot {
-        println!("* 今日建仓,今日盈亏自买入价起算(非昨收)");
+        println!("* {label}建仓的批次按买入价计算{label}盈亏");
     }
     if diluted {
         println!("摊薄口径:已实现盈亏已折入成本(对齐东财),成本≤0 时收益率显示 --");
@@ -352,53 +425,57 @@ async fn dashboard(store: &Store, cost_mode: CostMode) -> Result<()> {
     } else {
         0.0
     };
-    let today_pct = if prev_value != 0.0 {
-        today_pnl / prev_value
+    let day_result = if prev_value > 0.0 {
+        format!(
+            "{sym}{} ({:+.2}%)",
+            money(today_pnl),
+            today_pnl / prev_value * 100.0
+        )
     } else {
-        0.0
+        "--".to_string()
     };
     // 汇总行两个口径一致:始终报纯浮动 + 全账户已实现,不受 --cost-mode 影响,
     // 避免同一屏里两处"总盈亏"含义不同。
     println!(
-        "今日盈亏 ¥{} ({:+.2}%)   累计浮动 ¥{} ({:+.2}%)",
-        money(today_pnl),
-        today_pct * 100.0,
+        "{label}盈亏 {day_result}   累计浮动 {sym}{} ({:+.2}%)",
         money(total_pnl),
         total_pct * 100.0
     );
     // 第二行:已实现 / 总盈亏 / 总市值 [/ 现金 / 总资产]
     // 已实现取全账户(含已清仓品种),故总盈亏是账户级的、不等于表内各行相加。
-    let realized = store.realized_pnl(None)?;
+    let realized = realized_total(realized_map, currency);
     let mut line = String::new();
     if realized != 0.0 {
         line.push_str(&format!(
-            "已实现 ¥{}   总盈亏 ¥{}   ",
+            "已实现 {sym}{}   总盈亏 {sym}{}   ",
             money(realized),
             money(total_pnl + realized)
         ));
     }
-    line.push_str(&format!("总市值 ¥{}", money(total_value)));
-    if let Some(cash) = store.get_cash()? {
+    line.push_str(&format!("总市值 {sym}{}", money(total_value)));
+    if let Some(cash) = cash {
         line.push_str(&format!(
-            "   现金 ¥{}   总资产 ¥{}",
+            "   现金 {sym}{}   总资产 {sym}{}",
             money(cash),
             money(total_value + cash)
         ));
     }
     println!("{line}");
-    print_closed(store, Some(MAX_CLOSED_ROWS))?;
-    Ok(())
 }
 
 /// 已清仓品种区块:这些票已从持仓表消失,收益不在这里就彻底看不到了。
 /// limit=Some(n) 只列最近 n 只并提示总数,None 全列。无已清仓品种时静默跳过。
-fn print_closed(store: &Store, limit: Option<usize>) -> Result<()> {
-    let closed = store.closed_positions()?;
+fn print_closed(closed: &[&ClosedPosition], currency: Currency, limit: Option<usize>) {
     if closed.is_empty() {
-        return Ok(());
+        return;
     }
+    let sym = currency.symbol();
     let total: f64 = closed.iter().map(|c| c.realized_pnl).sum();
-    println!("\n已清仓 {} 只  已实现合计 ¥{}", closed.len(), money(total));
+    println!(
+        "\n已清仓 {} 只  已实现合计 {sym}{}",
+        closed.len(),
+        money(total)
+    );
     let shown = limit.unwrap_or(closed.len());
     let mut table = Table::new();
     table.set_header(vec![
@@ -432,7 +509,6 @@ fn print_closed(store: &Store, limit: Option<usize>) -> Result<()> {
             closed.len()
         );
     }
-    Ok(())
 }
 
 fn history(store: &Store) -> Result<()> {
@@ -445,6 +521,7 @@ fn history(store: &Store) -> Result<()> {
     table.set_header(vec![
         "日期",
         "代码",
+        "币种",
         "方向",
         "价格",
         "数量",
@@ -460,9 +537,11 @@ fn history(store: &Store) -> Result<()> {
         } else {
             &t.action
         };
+        let currency = currency_of(&t.code).map_or_else(|| "--".to_string(), |c| c.to_string());
         table.add_row(vec![
             t.date,
             t.code,
+            currency,
             action.to_string(),
             format!("{:.3}", t.price),
             t.quantity.to_string(),
@@ -472,8 +551,19 @@ fn history(store: &Store) -> Result<()> {
         ]);
     }
     println!("{table}");
-    print_realized(store, None)?;
-    print_closed(store, None)?;
+    let realized = store.realized_by_code()?;
+    let closed = store.closed_positions()?;
+    for currency in Currency::ALL {
+        let total = realized_total(&realized, currency);
+        if total != 0.0 {
+            println!("已实现盈亏 {}{}", currency.symbol(), money(total));
+        }
+        let sold: Vec<_> = closed
+            .iter()
+            .filter(|c| currency_of(&c.code) == Some(currency))
+            .collect();
+        print_closed(&sold, currency, None);
+    }
     Ok(())
 }
 
@@ -487,7 +577,7 @@ async fn stats(
     let all_positions = store.list_positions()?;
     // 目标集合:显式单只;--all 或省略代码 → 全部持仓(去重,保持列表顺序)。
     let targets: Vec<String> = match code {
-        Some(c) if !all => vec![c],
+        Some(c) if !all => vec![stock_input(&c)?.0],
         _ => {
             let mut seen = Vec::new();
             for p in &all_positions {
@@ -530,13 +620,15 @@ async fn stats_one(
     // 聚合该代码的在场批次：总量、加权成本、最早建仓日(从已读入的持仓过滤,不再查库)。
     let lots = || all_positions.iter().filter(|p| p.code == code);
     let qty: i64 = lots().map(|p| p.quantity).sum();
-    let realized = store.realized_pnl(Some(code))?;
+    let (_, market) = stock_input(code)?;
+    let sym = market.currency().symbol();
+    let realized = store.realized_pnl(code)?;
     if qty == 0 {
         // 已清仓/未持有:有已实现盈亏则展示(明确标注是本股),否则报错(含代码,便于定位笔误)。
         if realized != 0.0 {
             let name = store.get_stock(code)?.map(|s| s.name).unwrap_or_default();
             println!(
-                "{} {} 已清仓  本股已实现盈亏 ¥{}",
+                "{} {} 已清仓  本股已实现盈亏 {sym}{}",
                 code,
                 name,
                 money(realized)
@@ -562,7 +654,7 @@ async fn stats_one(
     let closes: Vec<f64> = klines.iter().map(|k| k.close).collect();
     let s = position_stats(avg_cost, qty, &dates, &closes);
     let last_date = dates.last().unwrap().clone();
-    let cal_days = days_since(&buy_date).unwrap_or(0);
+    let cal_days = days_since(&buy_date, market.currency()).unwrap_or(0);
 
     // 现价优先用实时行情,缺失退回本地日K收盘;市值/浮盈按现价算,避免旧价错账。
     let (cur, cur_value, cur_pnl) = match quote {
@@ -581,16 +673,22 @@ async fn stats_one(
         "建仓 {}（{} 自然日 / {} 交易日）",
         buy_date, cal_days, s.trading_days
     );
-    println!("成本 ¥{:.3} × {} = ¥{}", s.avg_cost, s.qty, money(s.cost));
+    println!(
+        "成本 {sym}{:.3} × {} = {sym}{}",
+        s.avg_cost,
+        s.qty,
+        money(s.cost)
+    );
     match quote {
         Some(q) => println!(
-            "现价 ¥{:.3} ({:+.2}% 今日)   市值 ¥{}",
+            "现价 {sym}{:.3} ({:+.2}% 当日)   市值 {sym}{}   当地行情时间 {}",
             cur,
             q.change_pct * 100.0,
-            money(cur_value)
+            money(cur_value),
+            q.as_of.as_deref().unwrap_or("--")
         ),
         None => println!(
-            "现价 ¥{:.3}（本地日K {} 收盘,无实时价）   市值 ¥{}",
+            "现价 {sym}{:.3}（本地日K {} 收盘,无实时价）   市值 {sym}{}",
             cur,
             last_date,
             money(cur_value)
@@ -598,7 +696,7 @@ async fn stats_one(
     }
     // 数据滞后陷阱:本地日K明显落后(>5 自然日,跳过周末/短假的假警报)时提醒更新。
     // 市值已优先用实时价,此提示主要针对下方的收益曲线/极值/基准同期对比。
-    if days_since(&last_date).unwrap_or(0) > 5 {
+    if days_since(&last_date, market.currency()).unwrap_or(0) > 5 {
         println!(
             "⚠ 本地日K截至 {},可能滞后;最新收盘请 stockrs data update {}",
             last_date, code
@@ -606,13 +704,13 @@ async fn stats_one(
     }
     println!("{}", "─".repeat(46));
     println!(
-        "浮动盈亏：¥{} ({:+.2}%)   日均 ¥{}/交易日",
+        "浮动盈亏：{sym}{} ({:+.2}%)   日均 {sym}{}/交易日",
         money(cur_pnl),
         cur_pct * 100.0,
         money(s.avg_daily_pnl)
     );
     println!(
-        "收益率：  今日 {}   近一周 {}   近一月 {}   累计 {:+.2}%",
+        "收益率：  当日 {}   近一周 {}   近一月 {}   累计 {:+.2}%",
         quote.map_or_else(
             || ret(s.ret_day),
             |q| format!("{:+.2}%", q.change_pct * 100.0)
@@ -622,12 +720,10 @@ async fn stats_one(
         cur_pct * 100.0
     );
 
-    // 基准对比(建仓至今、按收盘对齐):默认按市场自动选,--benchmark 覆盖;港股/取数失败则跳过。
-    let market = normalize_code(code).map(|(_, m)| m);
-    let bench_alias =
-        benchmark_override.or_else(|| market.and_then(|m| benchmark::benchmark_for(code, m)));
+    // 基准对比(建仓至今、按收盘对齐):默认按市场自动选,--benchmark 覆盖;取数失败则跳过。
+    let bench_alias = benchmark_override.or_else(|| benchmark::benchmark_for(code, market));
     if let Some(alias) = bench_alias {
-        match benchmark::fetch(store, alias, Some(&buy_date), Some(&last_date)).await {
+        match benchmark::fetch(store, alias, Period::Day, &dates).await {
             Some((_, bname, bks)) if bks.len() >= 2 => {
                 // 本股回报自持仓成本计(与上方浮盈同口径),基准自建仓日收盘计(同期"若改买指数");
                 // 标签写明两侧口径,避免把成本基回报误当收盘基。
@@ -651,13 +747,13 @@ async fn stats_one(
     if s.trading_days >= MIN_DAYS_FOR_CURVE {
         println!("{}", "─".repeat(46));
         println!(
-            "最大浮盈：¥{} ({:+.2}%) @ {}",
+            "最大浮盈：{sym}{} ({:+.2}%) @ {}",
             money(s.max_profit.0),
             s.max_profit.1 * 100.0,
             s.max_profit.2
         );
         println!(
-            "最大浮亏：¥{} ({:+.2}%) @ {}",
+            "最大浮亏：{sym}{} ({:+.2}%) @ {}",
             money(s.max_loss.0),
             s.max_loss.1 * 100.0,
             s.max_loss.2
@@ -676,7 +772,7 @@ async fn stats_one(
     }
 
     if realized != 0.0 {
-        println!("本股已实现盈亏 ¥{}", money(realized));
+        println!("本股已实现盈亏 {sym}{}", money(realized));
     }
     Ok(())
 }
@@ -688,6 +784,20 @@ mod tests {
     /// 今日盈亏 = (现价 - 基准价) × 持股,与 dashboard 内的算式同构。
     fn today_pnl(new_lot: bool, buy: f64, prev_close: f64, cur: f64, qty: i64) -> Option<f64> {
         today_basis(new_lot, buy, prev_close).map(|b| (cur - b) * qty as f64)
+    }
+
+    #[test]
+    fn realized_balances_are_never_summed_across_currencies() {
+        let balances = HashMap::from([
+            ("hk00700".to_string(), 37.0),
+            ("BRK.B".to_string(), -24.0),
+            ("aapl".to_string(), 5.0),
+            ("600519".to_string(), 101.0),
+            ("000858".to_string(), -20.0),
+        ]);
+        assert_eq!(realized_total(&balances, Currency::Hkd), 37.0);
+        assert_eq!(realized_total(&balances, Currency::Usd), -19.0);
+        assert_eq!(realized_total(&balances, Currency::Cny), 81.0);
     }
 
     #[test]
@@ -754,7 +864,7 @@ mod tests {
 
     #[test]
     fn basis_switches_on_position_date() {
-        let today = today();
+        let today = today(Currency::Cny);
         // 误录未来日期时也按当日建仓处理:昨收基准对它更无意义。
         let future = "9999-12-31";
         assert!(future >= today.as_str());
